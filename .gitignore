@@ -57,9 +57,6 @@ app.*.map.json
 /test/ui/layout/shots/
 failures/
 
-# 本機開發工具的個人設定(每台機器不一樣,不該共用)。
-.claude/settings.local.json
-
 # 簽署金鑰的密碼檔,放錯資料夾也不能進 git(正確位置是 android/key.properties)。
 key.properties
 *.jks
@@ -67,3 +64,8 @@ key.properties
 
 # FVM Version Cache
 .fvm/
+
+# Claude Code 的本機檔案，不進版控。
+CLAUDE.md
+CLAUDE.local.md
+.claude/
