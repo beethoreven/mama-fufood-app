@@ -64,8 +64,3 @@ key.properties
 
 # FVM Version Cache
 .fvm/
-
-# Claude Code 的本機檔案，不進版控。
-CLAUDE.md
-CLAUDE.local.md
-.claude/
