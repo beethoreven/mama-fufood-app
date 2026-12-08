@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/services.dart' show Clipboard, ClipboardData, rootBundle;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/log.dart';
@@ -160,6 +160,9 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
 ///   - 這一頁一定能匯出。匯出直接存到使用者自己的雲端硬碟,不經過我們的後端。不放匯入:
 ///     匯入舊格式的檔案時,要把紀錄送到後端轉換。
 ///   - 「前往更新」只打開 App 自己的 GitHub Release 或網站(UpdateLinks),其他網址改開網站。
+///   - 實際會打開的網址也印在頁面上,點了一樣打開、也能複製(打不開瀏覽器時可以貼到別處)。
+///     原因可以選取複製,但裡面的網址不做成連結:原因是後台的自由文字,不經過 UpdateLinks。
+///   - 小螢幕、大字級或原因很長時放不下:整頁可以捲動,內容少時照樣置中。
 class _ForceUpdatePage extends ConsumerStatefulWidget {
   const _ForceUpdatePage({required this.reason, required this.url});
 
@@ -207,6 +210,11 @@ class _ForceUpdatePageState extends ConsumerState<_ForceUpdatePage> {
     openLink(context, UpdateLinks.target(url));
   }
 
+  Future<void> _copyUpdateLink() async {
+    await Clipboard.setData(ClipboardData(text: UpdateLinks.target(widget.url)));
+    if (mounted) toast(context, '已複製更新網址');
+  }
+
   void _openExport() {
     Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) => Scaffold(appBar: AppBar(title: const Text('匯出紀錄')), body: const ImportExportPage(exportOnly: true)),
@@ -221,15 +229,17 @@ class _ForceUpdatePageState extends ConsumerState<_ForceUpdatePage> {
       canPop: false,
       child: Scaffold(
         body: SafeArea(
-          child: Padding(
+          child: LayoutBuilder(builder: (context, box) => SingleChildScrollView(
             padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: box.maxHeight - 48),
             child: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text('需要更新', style: t.titleLarge),
               const SizedBox(height: 12),
               Text('這個版本需要更新才能繼續使用。', style: t.bodyLarge),
               if (reason.isNotEmpty) ...[
                 const SizedBox(height: 8),
-                Text('原因：$reason', style: t.bodyLarge),
+                SelectableText('原因：$reason', style: t.bodyLarge),
               ],
               const SizedBox(height: 16),
               Text('手機上的紀錄不會受影響，更新前也可以先匯出。', style: t.bodyMedium),
@@ -239,6 +249,29 @@ class _ForceUpdatePageState extends ConsumerState<_ForceUpdatePage> {
                 icon: const Icon(Icons.open_in_new_rounded),
                 label: const Text('前往更新'),
               ),
+              const SizedBox(height: 4),
+              Row(children: [
+                Expanded(
+                  child: InkWell(
+                    onTap: _openUpdate,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      child: Text(
+                        UpdateLinks.target(widget.url),
+                        style: t.bodyMedium?.copyWith(
+                          color: Theme.of(context).colorScheme.primary,
+                          decoration: TextDecoration.underline,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                IconButton(
+                  onPressed: _copyUpdateLink,
+                  tooltip: '複製更新網址',
+                  icon: const Icon(Icons.copy_rounded),
+                ),
+              ]),
               const SizedBox(height: 8),
               OutlinedButton.icon(
                 onPressed: _checking ? null : _recheck,
@@ -254,7 +287,8 @@ class _ForceUpdatePageState extends ConsumerState<_ForceUpdatePage> {
                 label: const Text('匯出紀錄'),
               ),
             ]),
-          ),
+            ),
+          )),
         ),
       ),
     );

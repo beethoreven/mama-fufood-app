@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mama_fufood/services/daily_check.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
@@ -48,6 +49,45 @@ void main() {
     await blocked(tester, release, (launcher) async {
       await tap(tester, find.text('前往更新'));
       expect(launcher.opened, [release]);
+    });
+  });
+
+  testWidgets('更新網址印在頁面上：點了打開、也能複製', (tester) async {
+    const release = 'https://github.com/beethoreven/mama-fufood-app/releases/latest';
+    final copied = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copied.add((call.arguments as Map)['text'] as String);
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    await blocked(tester, release, (launcher) async {
+      await tap(tester, find.text(release));
+      expect(launcher.opened, [release]);
+      await tap(tester, find.byTooltip('複製更新網址'));
+      expect(copied, [release]);
+      expect(find.text('已複製更新網址'), findsOneWidget);
+    });
+  });
+
+  testWidgets('不是我們的網址：頁面上印的是網站', (tester) async {
+    await blocked(tester, 'https://example.com/mama-fufood.apk', (launcher) async {
+      expect(find.text(UpdateLinks.website), findsOneWidget);
+      await tap(tester, find.text(UpdateLinks.website));
+      expect(launcher.opened, [UpdateLinks.website]);
+    });
+  });
+
+  testWidgets('最小的螢幕、大字級：放得下，按鈕都按得到', (tester) async {
+    final s = Scenario('force_update_small', shows: () => find.text('需要更新'));
+    await runScenario(tester, s, screens[0], 1.15, seed: (services) async {
+      await services.store.setSetting(CheckKeys.forceMin, '9.0.0');
+      await services.store.setSetting(CheckKeys.forceReason, '這是一段比較長的更新原因，用來確認小螢幕放大字級時版面不會超出畫面。');
+      await services.store.setSetting(CheckKeys.forceUrl, 'https://github.com/beethoreven/mama-fufood-app/releases/latest');
+      await services.store.setSetting(CheckKeys.forceAt, '${fixedNow.millisecondsSinceEpoch}');
+    }, check: () async {
+      for (final f in [find.text('前往更新'), find.byTooltip('複製更新網址'), find.text('重新檢查'), find.text('匯出紀錄')]) {
+        expect(f.hitTestable(), findsOneWidget);
+      }
     });
   });
 
