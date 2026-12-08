@@ -17,10 +17,6 @@ abstract final class Limits {
   /// 每筆紀錄最多 3 張照片。
   static const photosPerRecord = 3;
 
-  /// 準備量、食用量 0~999.99,最多 2 位小數。
-  /// 內部以「百分之一」的整數儲存,避免浮點誤差。
-  static const amountMaxCenti = 99999;
-
   /// 月曆的年份範圍(第 7 節)。
   static const yearMin = 2020;
   static const yearMax = 2080;
