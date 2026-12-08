@@ -5,7 +5,7 @@ publish_to: 'none'
 # 版本規則:x.y.z,x 在重大修改時升;匯出格式的版本另外記在
 # lib/services/export_format.dart 的 ExportFormat.version,不必等於 x。
 # + 後面是 Android 的版本碼 = x×1000 + y×10 + z(dart run tool/check_version.dart 檢查)。
-version: 3.0.0+3000
+version: 3.1.0+3010
 
 # 版本一律釘在當下最新的正式版(2026-11-26 查 pub.dev)。Flutter 釘在 3.50.1(2026-11-26 查)。
 # Flutter 3.50 把 package:flutter/material.dart 標成過時,改由 material_ui 套件提供;這裡先不換(flutter analyze 會列出這些過時提示):
