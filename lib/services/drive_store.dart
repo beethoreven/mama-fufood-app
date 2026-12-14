@@ -268,18 +268,39 @@ class GoogleDriveStore implements CloudStore {
         }
       }, timeout: _transferTimeout);
 
-  DriveTransfer _transfer(Patience? patience) => DriveTransfer(
-      token: () => auth.driveAccessToken(interactive: interactive), dropToken: auth.dropDriveToken, patience: patience);
+  /// 開始之前可以跳授權畫面;傳到一半換新的權杖時不跳,使用者可能已經離開這個畫面。
+  Future<DriveTransfer> _transfer(Patience? patience) async {
+    if (interactive) {
+      try {
+        await auth.driveAccessToken(interactive: true);
+      } on NotSignedIn {
+        rethrow;
+      } on DriveNotAuthorized {
+        rethrow;
+      } catch (_) {
+        // 沒有網路:等一下傳的時候會再試
+      }
+    }
+    return DriveTransfer(
+        token: () => auth.driveAccessToken(interactive: false).timeout(_normalTimeout),
+        dropToken: auth.dropDriveToken,
+        patience: patience);
+  }
 
   @override
   Future<CloudFile> uploadLarge(String folderId, String name, File source, String mime,
-          {TransferProgress? progress, Patience? patience}) async =>
-      _file(drive.File.fromJson(await _transfer(patience)
-          .upload(folderId: folderId, name: name, source: source, mime: mime, fields: _fields, progress: progress)));
+      {TransferProgress? progress, Patience? patience}) async {
+    final made = await (await _transfer(patience))
+        .upload(folderId: folderId, name: name, source: source, mime: mime, fields: _fields, progress: progress);
+    if (made['id'] is String) return _file(drive.File.fromJson(made));
+    // 最後的回覆遺失,只知道傳完了:用檔名找回來,不要再傳一份。
+    final found = await (patience ?? Patience()).tryAgain(() => findByName(name));
+    return found ?? (throw const CloudError('network', '無法確認檔案有沒有存好，請稍後再試'));
+  }
 
   @override
-  Future<void> downloadLarge(String fileId, File target, {TransferProgress? progress, Patience? patience}) =>
-      _transfer(patience).download(fileId, target, progress: progress);
+  Future<void> downloadLarge(String fileId, File target, {TransferProgress? progress, Patience? patience}) async =>
+      (await _transfer(patience)).download(fileId, target, progress: progress);
 
   @override
   Future<CloudFile?> metadata(String fileId) async {

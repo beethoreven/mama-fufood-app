@@ -51,7 +51,8 @@ void main() {
     b.complete();
     await second;
     await Future<void>.delayed(const Duration(seconds: 2));
-    expect(calls, ['show 上傳照片', 'keepOn true', 'keepOn false', 'update 上傳照片']);
+    expect(calls, ['show 上傳照片', 'show 匯入', 'keepOn true', 'keepOn false', 'update 上傳照片'],
+        reason: '第一件可能被系統拒絕了，第二件要再掛一次');
     a.complete();
     await first;
     await Future<void>.delayed(const Duration(milliseconds: 50));

@@ -62,7 +62,12 @@ abstract final class MffCrypto {
   static List<int> _aad(Uint8List header, bool last) => [...header, last ? 1 : 0];
 
   /// 加密 plain(通常是 zip)寫成 .mff。
-  static Future<void> encryptFile({required File plain, required File out, required MffHeader header, required List<int> key}) async {
+  static Future<void> encryptFile(
+      {required File plain,
+      required File out,
+      required MffHeader header,
+      required List<int> key,
+      void Function(int done, int total)? progress}) async {
     final secret = SecretKey(key);
     final headerBytes = buildHeader(header);
     final prefix = base64.decode(header.noncePrefix);
@@ -82,6 +87,7 @@ abstract final class MffCrypto {
           ..add(box.cipherText)
           ..add(box.mac.bytes);
         index++;
+        progress?.call(offset, total);
         if (last) break;
       } while (true);
       await sink.flush();

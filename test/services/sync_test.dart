@@ -130,6 +130,91 @@ void main() {
     expect(b.asked, 0);
   });
 
+  group('同步的時候剛好又有人改', () {
+    late FakeCloud cloud;
+    late Phone a, b;
+    late String id;
+
+    setUp(() async {
+      cloud = FakeCloud();
+      a = Phone(cloud);
+      b = Phone(cloud);
+      await a.enable();
+      final baby = await a.store.addBaby('小寶');
+      id = (await a.add(baby.seq, note: '原本')).id;
+      await a.sync.syncNow(reason: 'test');
+      await b.enable();
+      await b.sync.syncNow(reason: 'test');
+    });
+
+    Future<String> note(Phone p) async => (await p.store.record(id))!.note;
+
+    test('下載新版本的時候，使用者存了修改：不會被蓋掉，當成衝突問', () async {
+      await a.edit(id, 'A 改的');
+      await a.sync.syncNow(reason: 'test');
+      cloud.beforeRead = (name) async {
+        if (name != CloudNames.record(id)) return;
+        cloud.beforeRead = null;
+        await b.edit(id, 'B 剛存的');
+      };
+      await b.sync.syncNow(reason: 'test');
+      expect(b.asked, 1);
+      expect(await note(b), 'B 剛存的');
+      expect(await b.dirty(), 0);
+      await a.sync.syncNow(reason: 'test');
+      expect(await note(a), 'B 剛存的');
+    });
+
+    test('上傳之前，另一支手機剛傳了它的修改：不會直接蓋掉，當成衝突問', () async {
+      await b.edit(id, 'B 改的');
+      cloud.beforeMetadata = (name) async {
+        if (name != CloudNames.record(id)) return;
+        cloud.beforeMetadata = null;
+        // A 的紀錄傳上去了,版本號還沒更新。
+        final e = cloud.files.values.singleWhere((e) => e.name == name);
+        e.bytes = utf8.encode(utf8.decode(e.bytes).replaceAll('原本', 'A 剛傳的'));
+        e.props['u'] = '${int.parse(e.props['u']!) + 1}';
+      };
+      await b.sync.syncNow(reason: 'test');
+      expect(b.asked, 1);
+      expect(await b.dirty(), 0);
+    });
+
+    test('修改畫面開著的時候，另一支手機的新版本同步進來：存檔後當成衝突問，不會直接蓋掉', () async {
+      final opened = (await b.store.record(id))!;
+      await a.edit(id, 'A 改的');
+      await a.sync.syncNow(reason: 'test');
+      await b.sync.syncNow(reason: 'test');
+      expect(await note(b), 'A 改的');
+
+      await b.store.saveRecord(
+          FeedRecord(
+            id: id, babySeq: opened.babySeq, timeUtcMs: opened.timeUtcMs, tzOffsetMinutes: opened.tzOffsetMinutes,
+            foodId: opened.foodId, preparedCenti: opened.preparedCenti, preparedUnitId: opened.preparedUnitId,
+            eatenCenti: opened.eatenCenti, eatenUnitId: opened.eatenUnitId, allergy: opened.allergy,
+            reaction: opened.reaction, note: 'B 從舊的改的', photoIds: opened.photoIds,
+            createdAtMs: opened.createdAtMs, updatedAtMs: 0,
+          ),
+          isNew: false,
+          basedOn: opened);
+      await b.sync.syncNow(reason: 'test');
+      expect(b.asked, 1);
+      expect(await note(b), 'B 從舊的改的');
+      expect(await b.dirty(), 0);
+      await b.sync.syncNow(reason: 'test');
+      expect(b.asked, 1, reason: '選過就不再問');
+    });
+
+    test('打開修改前比對雲端等太久：之後才下載到的不會在底下換掉內容', () async {
+      await a.edit(id, 'A 改的');
+      await a.sync.syncNow(reason: 'test');
+      cloud.beforeRead = (_) => Future<void>.delayed(const Duration(milliseconds: 8300));
+      expect(await b.sync.refreshBeforeEdit(id), isFalse);
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(await note(b), '原本');
+    });
+  });
+
   test('沒有衝突的修改自動合併；同一筆兩邊都改 → 交給使用者選（每筆保留較新的）', () async {
     final cloud = FakeCloud();
     final a = Phone(cloud), b = Phone(cloud);

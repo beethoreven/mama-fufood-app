@@ -198,6 +198,9 @@ class SyncEngine extends ChangeNotifier {
     _retry = Timer(Timing.syncRetryInterval, () => unawaited(syncNow(reason: 'retry')));
   }
 
+  /// 下一輪一定要逐筆比對,不能只看雲端的版本號。
+  bool _compareAgain = false;
+
   /// 一輪同步。回傳 true 表示完成;false 表示寫入時被別的手機搶先,要再跑一輪。
   Future<bool> _round(CloudStore c) async {
     final files = await c.listAppData('mff_');
@@ -215,13 +218,19 @@ class SyncEngine extends ChangeNotifier {
 
     var babiesChanged = await _mergeBabies(c, babiesFile);
 
-    if (!first && cloudVersion == base) {
+    // 使用者改的是比較舊的版本(見 Store.unseenVersion):雲端的版本號沒變,也要逐筆比對才會發現。
+    final unseen = await (_db.select(_db.records)..where((r) => r.cloudUpdatedAt.equals(Store.unseenVersion))).get();
+    final again = _compareAgain || unseen.isNotEmpty;
+    _compareAgain = false;
+    if (!first && !again && cloudVersion == base) {
       // 沒人動過:只要上傳。
-    } else if (!first && cloudVersion != null && cloudVersion == pending) {
+    } else if (!first && !again && cloudVersion != null && cloudVersion == pending) {
       // 上次其實傳成功了:雲端和本機一致的,清掉暫存。
       await _markLanded(remote);
-    } else {
-      await _merge(c, remote, first: first);
+    } else if (!await _merge(c, remote, first: first)) {
+      AppLog.info('sync.changed_meanwhile');
+      _compareAgain = true;
+      return false;
     }
 
     final dirty = await (_db.select(_db.records)..where((r) => r.dirty.equals(true))).get();
@@ -245,6 +254,13 @@ class SyncEngine extends ChangeNotifier {
       if (existing == null) {
         await c.createAppData(CloudNames.record(row.id), bytes, props: props);
       } else {
+        // 蓋掉之前再問一次:列完清單之後,別支手機可能剛傳了它的修改。
+        final now = await c.metadata(existing.id);
+        if (now != null && _RemoteRecord(now).updatedAt != remote[row.id]!.updatedAt) {
+          AppLog.info('sync.record_race');
+          _compareAgain = true;
+          return false;
+        }
         await c.updateAppData(existing.id, bytes, props: props);
       }
       uploaded[row.id] = row.updatedAt;
@@ -318,7 +334,18 @@ class SyncEngine extends ChangeNotifier {
     return ExportFormat.decodeRecord(clean, babySeq: seq, photosAsPaths: false);
   }
 
-  Future<void> _writeRemote(FeedRecord? r, String id, int remoteUpdatedAt) async {
+  /// 用雲端的版本蓋掉手機上的。[seen]:決定要蓋的時候,手機上的樣子。
+  ///
+  /// ★ 下載的時候使用者可能剛好存了修改:和 [seen] 不一樣就不蓋,回傳 false,這一輪要重新比對。
+  Future<bool> _writeRemote(FeedRecord? r, String id, int remoteUpdatedAt, {required RecordRow? seen}) =>
+      _db.transaction(() async {
+        final now = await (_db.select(_db.records)..where((x) => x.id.equals(id))).getSingleOrNull();
+        if (now != seen) return false;
+        await _overwrite(r, id, remoteUpdatedAt);
+        return true;
+      });
+
+  Future<void> _overwrite(FeedRecord? r, String id, int remoteUpdatedAt) async {
     if (r == null) {
       // 雲端那份是刪除標記:手機上也標記刪除。
       await (_db.update(_db.records)..where((x) => x.id.equals(id))).write(RecordsCompanion(
@@ -350,18 +377,15 @@ class SyncEngine extends ChangeNotifier {
   }
 
   /// 兩邊內容一樣:當成已經同步,修改時間用雲端的。
-  Future<void> _markSame(String id, int remoteUpdatedAt) =>
-      (_db.update(_db.records)..where((x) => x.id.equals(id))).write(
+  /// 比對的時候又被改過的不動,等一下上傳。
+  Future<void> _markSame(RecordRow local, int remoteUpdatedAt) =>
+      (_db.update(_db.records)..where((x) => x.id.equals(local.id) & x.updatedAt.equals(local.updatedAt))).write(
           RecordsCompanion(dirty: const Value(false), updatedAt: Value(remoteUpdatedAt), cloudUpdatedAt: Value(remoteUpdatedAt)));
 
   /// 衝突只看內容:寶寶、刪除與否、紀錄的每個欄位;不看最後修改時間。
   static bool _sameContent(RecordRow local, FeedRecord? remote) {
     if (local.deleted || remote == null) return local.deleted && remote == null;
-    String key(FeedRecord r) => jsonEncode({
-          ...ExportFormat.encodeRecord(r, photosAsPaths: false)..remove('updated_at'),
-          'baby_seq': r.babySeq,
-        });
-    return key(recordFromRow(local)) == key(remote);
+    return ExportFormat.sameContent(recordFromRow(local), remote);
   }
 
   Future<void> _markLanded(Map<String, _RemoteRecord> remote) async {
@@ -375,11 +399,11 @@ class SyncEngine extends ChangeNotifier {
     }
   }
 
-  /// 逐筆比對。無衝突的自動合併;衝突交給使用者選。
-  Future<void> _merge(CloudStore c, Map<String, _RemoteRecord> remote, {required bool first}) async {
+  /// 逐筆比對。無衝突的自動合併;衝突交給使用者選。回傳 false:比對的時候使用者又改了,要重新比對才能上傳。
+  Future<bool> _merge(CloudStore c, Map<String, _RemoteRecord> remote, {required bool first}) async {
     final locals = {for (final r in await _db.select(_db.records).get()) r.id: r};
     final conflicts = <(RecordRow, _RemoteRecord, FeedRecord?)>[];
-    var pulled = 0, arrived = 0;
+    var pulled = 0, arrived = 0, touched = false;
     final coming = remote.entries.where((e) => !locals.containsKey(e.key) && !e.value.deleted).length;
     for (final entry in remote.entries) {
       final r = entry.value;
@@ -387,7 +411,7 @@ class SyncEngine extends ChangeNotifier {
       if (local == null) {
         if (r.deleted) continue; // 在別支手機新增又刪掉的,這支手機沒看過,不用管
         arriving.value = (++arrived, coming);
-        await _writeRemote(await _download(c, r), entry.key, r.updatedAt);
+        if (!await _writeRemote(await _download(c, r), entry.key, r.updatedAt, seen: local)) touched = true;
         pulled++;
         continue;
       }
@@ -395,15 +419,15 @@ class SyncEngine extends ChangeNotifier {
       if (known == r.updatedAt) {
         // 雲端沒變;本機有改的話等一下上傳。
       } else if (known != null && !local.dirty) {
-        await _writeRemote(await _download(c, r), entry.key, r.updatedAt);
+        if (!await _writeRemote(await _download(c, r), entry.key, r.updatedAt, seen: local)) touched = true;
         pulled++;
       } else if (local.updatedAt == r.updatedAt && local.deleted == r.deleted) {
-        await _markSame(local.id, r.updatedAt);
+        await _markSame(local, r.updatedAt);
       } else {
         // 兩邊都可能改過:比內容,不比修改時間(例如匯入的紀錄標成剛修改,但內容和雲端一樣)。
         final remoteRecord = await _download(c, r);
         if (_sameContent(local, remoteRecord)) {
-          await _markSame(local.id, r.updatedAt);
+          await _markSame(local, r.updatedAt);
         } else {
           conflicts.add((local, r, remoteRecord));
         }
@@ -416,7 +440,7 @@ class SyncEngine extends ChangeNotifier {
       }
     }
     if (pulled > 0) AppLog.info('sync.pulled', {'n': pulled});
-    if (conflicts.isEmpty) return;
+    if (conflicts.isEmpty) return !touched;
 
     final list = <SyncConflict>[];
     for (final (local, r, remoteRecord) in conflicts) {
@@ -441,13 +465,14 @@ class SyncEngine extends ChangeNotifier {
         _ => r.updatedAt > local.updatedAt,
       };
       if (takeRemote) {
-        await _writeRemote(conflict.remote, local.id, r.updatedAt);
+        if (!await _writeRemote(conflict.remote, local.id, r.updatedAt, seen: local)) touched = true;
       } else {
         // 手機上的贏:記下看過的雲端版本,保持 dirty,等一下覆蓋雲端。
         await (_db.update(_db.records)..where((x) => x.id.equals(local.id)))
             .write(RecordsCompanion(dirty: const Value(true), cloudUpdatedAt: Value(r.updatedAt)));
       }
     }
+    return !touched;
   }
 
   /// 寶寶清單的合併。寶寶用**名字**認:手機上和雲端同名的就是同一個寶寶,
@@ -574,6 +599,7 @@ class SyncEngine extends ChangeNotifier {
     if (!await enabled()) return false;
     final c = cloud();
     if (c == null) return false;
+    var late = false;
     try {
       return await Future(() async {
         final files = await c.listAppData(CloudNames.record(recordId));
@@ -582,11 +608,14 @@ class SyncEngine extends ChangeNotifier {
         final r = _RemoteRecord(f);
         final local = await (_db.select(_db.records)..where((x) => x.id.equals(recordId))).getSingleOrNull();
         if (local == null || local.dirty || local.cloudUpdatedAt == r.updatedAt) return false;
-        await _writeRemote(await _download(c, r), recordId, r.updatedAt);
+        final newer = await _download(c, r);
+        // 等太久,使用者已經用手機上的版本開始改了:不能在底下換掉它。
+        if (late || !await _writeRemote(newer, recordId, r.updatedAt, seen: local)) return false;
         AppLog.info('sync.refreshed_before_edit');
         return true;
       }).timeout(const Duration(seconds: 8));
     } catch (e) {
+      late = true;
       AppLog.warn('sync.refresh_failed', {'type': e.runtimeType.toString()});
       return false;
     }

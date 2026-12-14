@@ -7,6 +7,7 @@ import '../core/text.dart';
 import '../core/time.dart';
 import '../domain/catalog.dart';
 import '../domain/record.dart';
+import '../services/export_format.dart';
 import 'database.dart';
 
 class Baby {
@@ -243,7 +244,10 @@ class Store {
   ///
   /// 回傳 true:修改的時候,這筆紀錄已經在另一支手機上刪除,用剛剛的內容存回來了
   /// (使用者剛輸入的內容不能悄悄消失)。
-  Future<bool> saveRecord(FeedRecord r, {required bool isNew}) async {
+  ///
+  /// [basedOn]:使用者是從哪個內容開始改的。改的時候,另一支手機的新版本可能已經同步進來:照樣存,
+  /// 但是標成「沒看過雲端那一版」([unseenVersion]),下次同步會當成衝突問使用者,不會直接蓋掉雲端的。
+  Future<bool> saveRecord(FeedRecord r, {required bool isNew, FeedRecord? basedOn}) async {
     if (await countOnDay(r.babySeq, r.day, exceptId: isNew ? null : r.id) >= Limits.recordsPerDay) {
       throw const InputProblem('這一天已經有 ${Limits.recordsPerDay} 筆紀錄了');
     }
@@ -274,11 +278,18 @@ class Store {
       await db.into(db.records).insert(companion.copyWith(createdAt: Value(now)));
       return false;
     }
-    final before = await (db.select(db.records)..where((x) => x.id.equals(r.id))).getSingleOrNull();
-    if (before == null) throw const InputProblem('這個寶寶已經在另一支手機上刪除，沒有儲存');
-    await (db.update(db.records)..where((x) => x.id.equals(r.id))).write(companion.copyWith(deleted: const Value(false)));
-    return before.deleted;
+    return db.transaction(() async {
+      final before = await (db.select(db.records)..where((x) => x.id.equals(r.id))).getSingleOrNull();
+      if (before == null) throw const InputProblem('這個寶寶已經在另一支手機上刪除，沒有儲存');
+      final unseen = basedOn != null && !before.deleted && !ExportFormat.sameContent(recordFromRow(before), basedOn);
+      await (db.update(db.records)..where((x) => x.id.equals(r.id))).write(companion.copyWith(
+          deleted: const Value(false), cloudUpdatedAt: unseen ? const Value(unseenVersion) : const Value.absent()));
+      return before.deleted;
+    });
   }
+
+  /// 紀錄的 cloudUpdatedAt 是這個值:手機上的修改不是從雲端現在那一版改來的。
+  static const unseenVersion = -1;
 
   /// 刪除用標記(避免同步後「復活」),照片另外處理。
   Future<void> deleteRecord(String id) => (db.update(db.records)..where((r) => r.id.equals(id))).write(

@@ -82,7 +82,7 @@ class DriveTransfer {
   String? _token;
   var _refusedInRow = 0;
 
-  /// 上傳,回傳雲端的檔案資料([fields] 指定的欄位)。
+  /// 上傳,回傳雲端的檔案資料([fields] 指定的欄位)。最後的回覆遺失時,可能只知道傳完了,是空的。
   Future<Map<String, Object?>> upload({
     required String folderId,
     required String name,
@@ -224,7 +224,13 @@ class DriveTransfer {
     final response = await _open(request, pulse);
     if (response.statusCode == 200 || response.statusCode == 201) {
       final body = await response.stream.bytesToString().timeout(quiet);
-      return (file: (jsonDecode(body) as Map).cast<String, Object?>(), received: total);
+      Map<String, Object?> file;
+      try {
+        file = (jsonDecode(body) as Map).cast<String, Object?>();
+      } catch (_) {
+        file = const {}; // 傳完了,只是沒有附上檔案資料
+      }
+      return (file: file, received: total);
     }
     if (response.statusCode == 308) {
       await response.stream.drain<void>().timeout(quiet);

@@ -38,14 +38,15 @@ abstract final class LongWork {
 
   static void _say(Object who, String? text) {
     final was = _running.isNotEmpty;
-    _running.remove(who); // 重新放進去,排到最後
+    final before = _running.remove(who); // 重新放進去,排到最後
     if (text != null) _running[who] = text;
     if (_running.isEmpty) {
       _later?.cancel();
       _later = null;
       if (was) _send(_work, 'stop', null);
-    } else if (!was) {
-      _send(_work, 'show', _running.values.last);
+    } else if (before == null && text != null) {
+      // 每一件新的工作都重新掛一次:前一件(例如背景上傳)掛的時候可能被系統拒絕了。
+      _send(_work, 'show', text);
     } else {
       // 等一下再送當時最新的文字,最後一次更新才不會被丟掉。
       _later ??= Timer(_gap, () {

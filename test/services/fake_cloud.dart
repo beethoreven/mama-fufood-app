@@ -36,6 +36,12 @@ class FakeCloud implements CloudStore {
   /// 再下載這麼多個檔案之後就斷網。
   int? downloadsLeft;
 
+  /// 讀一份 App 專用區的檔案之前做的事(模擬下載到一半時發生別的事)。
+  Future<void> Function(String name)? beforeRead;
+
+  /// 查一個檔案的資料之前做的事。
+  Future<void> Function(String name)? beforeMetadata;
+
   /// 接下來這麼多次下載會斷線,之後就恢復。
   int brokenDownloads = 0;
 
@@ -62,7 +68,9 @@ class FakeCloud implements CloudStore {
     _check();
     final e = files[fileId];
     if (e == null) throw const CloudError('not_found', 'not found');
-    return Uint8List.fromList(e.bytes);
+    final bytes = Uint8List.fromList(e.bytes);
+    await beforeRead?.call(e.name);
+    return bytes;
   }
 
   @override
@@ -134,8 +142,8 @@ class FakeCloud implements CloudStore {
   @override
   Future<CloudFile?> metadata(String fileId) async {
     _check();
-    final e = files[fileId];
-    return e?.toCloud(fileId);
+    if (files[fileId] case final e?) await beforeMetadata?.call(e.name);
+    return files[fileId]?.toCloud(fileId);
   }
 
   @override

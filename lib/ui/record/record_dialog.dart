@@ -562,7 +562,7 @@ class _RecordDialogState extends ConsumerState<RecordDialog> {
         createdAtMs: original.createdAtMs,
         updatedAtMs: 0,
       );
-      await store.saveRecord(updated, isNew: false);
+      await store.saveRecord(updated, isNew: false, basedOn: original);
       await services.photos.afterCommit(
           photos: [for (final id in keep) DraftPhoto.existing(id)], previous: original.photoIds);
       AppLog.info('record.photo_deleted');
@@ -702,7 +702,7 @@ class _RecordDialogState extends ConsumerState<RecordDialog> {
       }
       final restored = await store.db.transaction(() async {
         await services.photos.stageDraft(recordId: id, photos: d.photos);
-        return store.saveRecord(draftRecord, isNew: isNew);
+        return store.saveRecord(draftRecord, isNew: isNew, basedOn: _original);
       });
       await services.photos.afterCommit(photos: d.photos, previous: _original?.photoIds ?? const []);
       AppLog.info(isNew ? 'record.added' : 'record.updated', {'photos': d.photos.length});

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import '../core/constants.dart';
 import '../core/text.dart';
 import '../core/time.dart';
@@ -9,6 +11,12 @@ import '../domain/record.dart';
 abstract final class ExportFormat {
   /// 格式版本,和 App 的版本號分開記。改格式時要升這個數字,並在後端新增轉換程式。
   static const version = 1;
+
+  /// 兩筆紀錄的內容一不一樣:寶寶與每個欄位;不看最後修改時間。
+  static bool sameContent(FeedRecord a, FeedRecord b) {
+    String key(FeedRecord r) => jsonEncode({...encodeRecord(r, photosAsPaths: false)..remove('updated_at'), 'baby_seq': r.babySeq});
+    return key(a) == key(b);
+  }
 
   static Map<String, Object?> encodeRecord(FeedRecord r, {required bool photosAsPaths}) => {
         'id': r.id,

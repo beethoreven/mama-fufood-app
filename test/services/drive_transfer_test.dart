@@ -191,6 +191,19 @@ void main() {
     expect(drive.got.toBytes(), bytes);
   });
 
+  test('傳完了，但是回覆裡沒有檔案資料：不再重傳', () async {
+    var asked = 0;
+    drive.trouble = (r) async {
+      if (r.method != 'PUT' || !r.headers.value('content-range')!.startsWith('bytes ${chunk * 4}-')) return false;
+      asked++;
+      await r.drain<void>();
+      await r.response.close();
+      return true;
+    };
+    expect(await upload(transfer()), isEmpty);
+    expect(asked, 1);
+  });
+
   test('連線卡住沒有動靜：中斷後接著傳', () async {
     var stuck = false;
     drive.trouble = (r) async {

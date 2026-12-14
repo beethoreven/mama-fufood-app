@@ -129,7 +129,7 @@ class ExportService {
         noncePrefix: base64.encode(MffCrypto.randomBytes(8)),
       );
       final mff = File(p.join(tmp.path, 'out.mff'));
-      await MffCrypto.encryptFile(plain: zipFile, out: mff, header: header, key: key.bytes);
+      await MffCrypto.encryptFile(plain: zipFile, out: mff, header: header, key: key.bytes, progress: _transferStep('加密', progress));
 
       progress?.call('上傳到雲端硬碟');
       final name = fileName(DateTime.now());
