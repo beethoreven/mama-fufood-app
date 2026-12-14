@@ -88,11 +88,15 @@ abstract class CloudStore {
   Future<List<CloudFile>> listPhotos();
 
   /// 丟進雲端硬碟的垃圾桶(30 天內使用者還救得回來),或從垃圾桶還原。
+  /// 丟的時候在檔案上記下 [clearedMark],每一支手機都看得到;還原時拿掉。
   Future<void> setTrashed(String fileId, bool trashed);
 
   /// 永久刪除,不進垃圾桶。
   Future<void> delete(String fileId);
 }
+
+/// 檔案屬性:App 丟進垃圾桶過(見 PhotoService 的對帳)。
+const clearedMark = 'mff_cleared';
 
 class GoogleDriveStore implements CloudStore {
   GoogleDriveStore(this.auth, {required this.interactive});
@@ -313,7 +317,11 @@ class GoogleDriveStore implements CloudStore {
   @override
   Future<void> setTrashed(String fileId, bool trashed) async {
     try {
-      await _call((api) => api.files.update(drive.File(trashed: trashed), fileId, $fields: 'id'));
+      await _call((api) => api.files.update(
+          // null 會拿掉這個屬性
+          drive.File(trashed: trashed, appProperties: {clearedMark: trashed ? '1' : null}),
+          fileId,
+          $fields: 'id'));
     } on CloudError catch (e) {
       if (e.kind != 'not_found') rethrow; // 已經永久刪除了
     }

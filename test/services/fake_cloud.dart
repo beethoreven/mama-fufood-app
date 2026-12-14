@@ -162,6 +162,7 @@ class FakeCloud implements CloudStore {
     final e = files[fileId];
     if (e == null) return;
     if (refuseTrash) throw const CloudError('unauthorized', '雲端硬碟的權限不足，請重新登入');
+    trashed ? e.props[clearedMark] = '1' : e.props.remove(clearedMark);
     if (trashed || !folderTrashed) e.trashed = trashed;
   }
 

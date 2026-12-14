@@ -460,7 +460,8 @@ class PhotoService {
 
   /// 一天一次(使用者按「現在同步」時不限,見 [compareNow]),紀錄都到齊之後:雲端的照片和紀錄比對,不管是哪一支手機上傳的。
   ///
-  /// - 沒有紀錄在用,而且存了 [Timing.cloudUnusedKeep] 以上:丟進雲端硬碟的垃圾桶。
+  /// - 沒有紀錄在用,而且存了 [Timing.cloudUnusedKeep] 以上:丟進雲端硬碟的垃圾桶。只丟一次:
+  ///   使用者自己從垃圾桶撿回來的,就是想留著,不再動它。
   /// - 還在用,卻在垃圾桶:還原。
   /// - 還在用,雲端沒有:手機上有就當成新照片,等一下重新上傳。
   ///
@@ -491,6 +492,7 @@ class PhotoService {
       if (used.containsKey(id)) continue;
       for (final f in copies) {
         if (f.createdAt == null || f.createdAt!.isAfter(before)) continue;
+        if (f.props.containsKey(clearedMark)) continue; // 丟過又出現在這裡:使用者撿回來的
         // 剛才這段時間可能匯入了用到它的紀錄,或關掉了紀錄同步。
         if (!await recordsSynced() || (await store.photosInUse()).containsKey(id)) return;
         try {
@@ -505,7 +507,18 @@ class PhotoService {
       }
     }
     for (final MapEntry(key: id, value: recordId) in used.entries) {
-      if (live.containsKey(id)) continue;
+      if (live[id] case final copies?) {
+        // 又有紀錄在用了:拿掉記號,以後沒人用時照樣會丟。
+        for (final f in copies.where((f) => f.props.containsKey(clearedMark))) {
+          try {
+            await c.setTrashed(f.id, false);
+          } on CloudError catch (e) {
+            if (e.kind == 'network') rethrow;
+            AppLog.warn('photo.one_failed', {'kind': e.kind});
+          }
+        }
+        continue;
+      }
       if (trashed[id] case final there?) {
         // 整個資料夾被丟進垃圾桶的,只還原檔案沒有用(或被拒絕):當成雲端沒有。
         try {

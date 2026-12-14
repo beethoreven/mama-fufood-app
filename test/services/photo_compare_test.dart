@@ -139,6 +139,44 @@ void main() {
       expect(entry(used).trashed, isFalse);
     });
 
+    test('只丟一次：使用者從垃圾桶撿回來的不再丟；又被用到之後，下次沒人用照樣丟', () async {
+      await a.addWithPhoto();
+      final orphan = newId();
+      await cloud.upload('x', '$orphan.jpg', Stream.value([1]), 1, 'image/jpeg');
+      ageAll();
+      await a.syncAll();
+      expect(entry(orphan).trashed, isTrue);
+
+      entry(orphan).trashed = false; // 使用者撿回來
+      await a.syncAll();
+      await b.syncAll();
+      await b.photos.compareNow();
+      expect(entry(orphan).trashed, isFalse, reason: '另一支手機也不丟');
+
+      await a.use();
+      final record = await addRecord(a.store, photoIds: [orphan]);
+      await a.syncAll();
+      expect(entry(orphan).trashed, isFalse);
+      expect(entry(orphan).props, isEmpty, reason: '又有人用了，記號拿掉');
+      await a.store.deleteRecord(record.id);
+      await a.syncAll();
+      expect(entry(orphan).trashed, isTrue);
+    });
+
+    test('在 App 裡刪掉的照片，使用者撿回來之後也不再丟', () async {
+      await a.addWithPhoto();
+      final recordId = newId();
+      final gone = await a.addWithPhoto(recordId: recordId);
+      await a.syncAll();
+      ageAll();
+      await a.store.deleteRecord(recordId);
+      await a.syncAll();
+      expect(entry(gone).trashed, isTrue);
+      entry(gone).trashed = false;
+      await a.syncAll();
+      expect(entry(gone).trashed, isFalse);
+    });
+
     test('自動對帳還在跑的時候按「現在同步」：跑完再對一次', () async {
       final used = await a.addWithPhoto();
       await a.syncAll();
