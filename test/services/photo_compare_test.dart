@@ -190,6 +190,24 @@ void main() {
       expect(await a.photos.resolve(id), isNotNull);
     });
 
+    test('對帳出錯（列不出清單、不准丟或還原）：新照片照樣上傳', () async {
+      final kept = await a.addWithPhoto();
+      await a.syncAll();
+      entry(kept).trashed = true;
+      await cloud.upload('x', '${newId()}.jpg', Stream.value([1]), 1, 'image/jpeg');
+      ageAll();
+      cloud.refuseTrash = true;
+      final first = await a.addWithPhoto();
+      await a.syncAll();
+      expect(cloud.visible, containsAll(['$first.jpg', '$kept.jpg']), reason: '還原不了的，手機上有就重新上傳');
+
+      cloud.failListPhotos = true;
+      final second = await a.addWithPhoto();
+      await a.syncAll();
+      expect(cloud.visible, contains('$second.jpg'));
+      expect(await a.store.getSetting(Keys.photosComparedDay), isNull, reason: '沒對成，下次再對');
+    });
+
     test('雲端空間滿了，沒人用的照片還是清得掉', () async {
       await a.addWithPhoto();
       await a.syncAll();

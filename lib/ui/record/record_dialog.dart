@@ -527,7 +527,7 @@ class _RecordDialogState extends ConsumerState<RecordDialog> {
       await service.discardDraft([p]); // 剛選的、還沒存檔的:拿掉就不能復原,檔案也不留
       return;
     }
-    final ok = await confirm(context, title: '刪除這張照片？', message: '刪除後無法在 App 裡復原。已經存到雲端的，會移到你的雲端硬碟的垃圾桶。', ok: '刪除', danger: true);
+    final ok = await confirm(context, title: '刪除這張照片？', message: '刪除後無法在 App 裡復原。有開雲端同步時，雲端的那一份會移到你的雲端硬碟的垃圾桶。', ok: '刪除', danger: true);
     if (ok && mounted) await _deleteSavedPhoto(p.id);
   }
 
@@ -722,7 +722,7 @@ class _RecordDialogState extends ConsumerState<RecordDialog> {
   }
 
   Future<void> _delete() async {
-    final ok = await confirm(context, title: '刪除這筆紀錄？', message: '刪除後無法在 App 裡復原。已經存到雲端的照片，會移到你的雲端硬碟的垃圾桶。', ok: '刪除', danger: true);
+    final ok = await confirm(context, title: '刪除這筆紀錄？', message: '刪除後無法在 App 裡復原。有開雲端同步時，雲端的照片會移到你的雲端硬碟的垃圾桶。', ok: '刪除', danger: true);
     if (!ok || !mounted) return;
     final services = ref.read(servicesProvider);
     final record = _original!;

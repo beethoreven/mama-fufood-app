@@ -338,7 +338,12 @@ class PhotoService {
       await _deletePending(c);
       await _endCached(c);
       // 在上傳之前:雲端空間滿了的時候上傳會失敗,沒人用的照片還是要能清掉。
-      await _compareWithCloud(c);
+      // ★ 對帳出錯不能擋住上傳:當天沒對完會一直重試,照片就永遠傳不上去。
+      try {
+        await _compareWithCloud(c);
+      } catch (e) {
+        AppLog.warn('photo.compare_failed', {'type': e is CloudError ? e.kind : e.runtimeType.toString()});
+      }
       if (!await cloudEnabled()) return;
       await _freeUploaded(c);
       await _uploadPending(c);
@@ -477,7 +482,13 @@ class PhotoService {
         if (f.createdAt == null || f.createdAt!.isAfter(before)) continue;
         // 剛才這段時間可能匯入了用到它的紀錄,或關掉了紀錄同步。
         if (!await recordsSynced() || (await store.photosInUse()).containsKey(id)) return;
-        await c.setTrashed(f.id, true);
+        try {
+          await c.setTrashed(f.id, true);
+        } on CloudError catch (e) {
+          if (e.kind == 'network') rethrow;
+          AppLog.warn('photo.one_failed', {'kind': e.kind});
+          continue; // 這一張明天再試,不擋其他的
+        }
         if ((await _row(id))?.hasLocal == false) await _deleteRow(id);
         cleared++;
       }
@@ -485,11 +496,16 @@ class PhotoService {
     for (final MapEntry(key: id, value: recordId) in used.entries) {
       if (live.containsKey(id)) continue;
       if (trashed[id] case final there?) {
-        await c.setTrashed(there.id, false);
-        // 整個資料夾被丟進垃圾桶的,只還原檔案沒有用:當成雲端沒有。
-        if ((await c.metadata(there.id))?.trashed == false) {
-          restored++;
-          continue;
+        // 整個資料夾被丟進垃圾桶的,只還原檔案沒有用(或被拒絕):當成雲端沒有。
+        try {
+          await c.setTrashed(there.id, false);
+          if ((await c.metadata(there.id))?.trashed == false) {
+            restored++;
+            continue;
+          }
+        } on CloudError catch (e) {
+          if (e.kind == 'network') rethrow;
+          AppLog.warn('photo.one_failed', {'kind': e.kind});
         }
       }
       final row = await _row(id);

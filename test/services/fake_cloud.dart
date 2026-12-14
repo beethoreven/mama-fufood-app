@@ -20,6 +20,12 @@ class FakeCloud implements CloudStore {
   /// 使用者把整個資料夾丟進垃圾桶:只還原裡面的檔案沒有用。
   bool folderTrashed = false;
 
+  /// 不准丟進垃圾桶或還原。
+  bool refuseTrash = false;
+
+  /// 列照片的清單失敗。
+  bool failListPhotos = false;
+
   /// 使用者的雲端硬碟滿了。
   bool full = false;
 
@@ -128,6 +134,7 @@ class FakeCloud implements CloudStore {
   @override
   Future<List<CloudFile>> listPhotos() async {
     _check();
+    if (failListPhotos) throw const CloudError('other', '雲端硬碟回應錯誤');
     return [
       for (final e in files.entries)
         if (!e.value.appData && e.value.name.endsWith('.jpg')) e.value.toCloud(e.key),
@@ -139,6 +146,7 @@ class FakeCloud implements CloudStore {
     _check();
     final e = files[fileId];
     if (e == null) return;
+    if (refuseTrash) throw const CloudError('unauthorized', '雲端硬碟的權限不足，請重新登入');
     if (trashed || !folderTrashed) e.trashed = trashed;
   }
 
