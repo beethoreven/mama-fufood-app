@@ -104,4 +104,39 @@ void main() {
     expect(imported.single.photoIds.single, isNot(photo));
     expect(await photos.bytesOf(imported.single.photoIds.single), [1, 2, 3]);
   });
+
+  group('匯出時照片只在雲端', () {
+    setUp(() async {
+      for (final dir in ['support/photos', 'cache/photos']) {
+        final f = File('${root.path}/$dir/$photo.jpg');
+        if (f.existsSync()) f.deleteSync();
+      }
+      expect(await photos.bytesOf(photo), [1, 2, 3], reason: '雲端有');
+    });
+
+    ExportService exporter() => ExportService(
+        store: store, photos: photos, appVersion: () => '3.1.0', photoWaits: List.filled(3, const Duration(milliseconds: 1)));
+
+    test('下載時斷線：等恢復後接著做，匯出成功', () async {
+      cloud.brokenDownloads = 2;
+      final steps = <String>[];
+      final done = await exporter().run(cloud, progress: steps.add);
+      expect(done.photos, 1);
+      expect(cloud.brokenDownloads, 0);
+      expect(steps, contains(contains('網路中斷')));
+    });
+
+    test('一直連不上：試完次數才說沒有匯出', () async {
+      cloud.brokenDownloads = 99;
+      await expectLater(exporter().run(cloud), throwsA(isA<ExportProblem>()));
+      expect(cloud.brokenDownloads, 95);
+    });
+
+    test('雲端找不到那張照片：不重試', () async {
+      cloud.files.removeWhere((_, e) => e.name == '$photo.jpg');
+      final steps = <String>[];
+      await expectLater(exporter().run(cloud, progress: steps.add), throwsA(isA<ExportProblem>()));
+      expect(steps, isNot(contains(contains('網路中斷'))));
+    });
+  });
 }

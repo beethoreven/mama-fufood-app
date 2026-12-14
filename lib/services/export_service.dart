@@ -6,6 +6,7 @@ import 'package:drift/drift.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../core/constants.dart';
 import '../core/log.dart';
 import '../core/time.dart';
 import '../data/store.dart';
@@ -39,11 +40,14 @@ class ExportResult {
 /// 一個檔包含這支手機上的全部寶寶;整份加密(包含照片);存到使用者自己的雲端硬碟
 /// 「媽媽記副食品」資料夾。沒有任何紀錄也可以匯出(裡面有設定)。
 class ExportService {
-  ExportService({required this.store, required this.photos, required this.appVersion});
+  ExportService({required this.store, required this.photos, required this.appVersion, this.photoWaits = TransferSpec.waits});
 
   final Store store;
   final PhotoService photos;
   final String Function() appVersion;
+
+  /// 照片下載斷線時,每次等多久再試(測試會改短)。
+  final List<Duration> photoWaits;
 
   static const folder = ['媽媽記副食品'];
 
@@ -101,8 +105,9 @@ class ExportService {
       encoder.addArchiveFile(ArchiveFile.string('data.json', jsonEncode(data)));
       for (final (i, id) in photoIds.indexed) {
         progress?.call('整理照片 ${i + 1}／${photoIds.length}');
-        // 照片只在雲端時先下載;任何一張失敗,整份匯出失敗(備份要嘛完整、要嘛不做)。
-        final bytes = await photos.bytesOf(id);
+        // 照片只在雲端時先下載,斷線會等恢復再試;任何一張還是失敗,整份匯出失敗(備份要嘛完整、要嘛不做)。
+        final bytes = await photos.bytesOf(id,
+            waits: photoWaits, waiting: () => progress?.call('網路中斷，等恢復後接著下載照片（${i + 1}／${photoIds.length}）'));
         if (bytes == null) {
           await encoder.close();
           throw const ExportProblem('有照片無法從雲端下載，這次沒有匯出。請確認網路後再試。');

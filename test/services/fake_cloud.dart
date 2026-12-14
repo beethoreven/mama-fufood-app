@@ -36,6 +36,9 @@ class FakeCloud implements CloudStore {
   /// 再下載這麼多個檔案之後就斷網。
   int? downloadsLeft;
 
+  /// 接下來這麼多次下載會斷線,之後就恢復。
+  int brokenDownloads = 0;
+
   /// 下載永遠不回應(模擬網路卡住)。
   bool hangDownloads = false;
 
@@ -102,6 +105,10 @@ class FakeCloud implements CloudStore {
   @override
   Future<void> downloadToFile(String fileId, File target) async {
     _check();
+    if (brokenDownloads > 0) {
+      brokenDownloads--;
+      throw const CloudError('network', '無法連上 Google 雲端硬碟，請確認網路後再試');
+    }
     if (downloadsLeft case final n?) {
       if (n == 0) throw const CloudError('network', '無法連上 Google 雲端硬碟，請確認網路後再試');
       downloadsLeft = n - 1;

@@ -670,7 +670,8 @@ class PhotoService {
   }
 
   /// 匯出與複製用:照片的位元組;拿不到回 null。不算「看過」,為這件事下載的也不留在手機上。
-  Future<List<int>?> bytesOf(String id) async {
+  /// [waits]:下載時斷線或卡住,每次等多久再試(匯出用;預設不重試)。雲端找不到、沒有權限就不重試。
+  Future<List<int>?> bytesOf(String id, {List<Duration> waits = const [], void Function()? waiting}) async {
     // 兩次:剛要讀的時候,正本可能剛好被搬到暫存。
     for (var i = 0; i < 2; i++) {
       try {
@@ -692,11 +693,16 @@ class PhotoService {
       }
     }
 
-    try {
-      return await fetch().timeout(loadTimeout);
-    } catch (e) {
-      AppLog.warn('photo.bytes_failed', {'type': e.runtimeType.toString()});
-      return null;
+    for (var tried = 0;; tried++) {
+      try {
+        return await fetch().timeout(loadTimeout);
+      } catch (e) {
+        AppLog.warn('photo.bytes_failed', {'type': e.runtimeType.toString()});
+        final mayRecover = e is TimeoutException || (e is CloudError && const ['network', 'other'].contains(e.kind));
+        if (!mayRecover || tried >= waits.length) return null;
+        waiting?.call();
+        await Future<void>.delayed(waits[tried]);
+      }
     }
   }
 
