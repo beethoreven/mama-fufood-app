@@ -11,6 +11,7 @@ import '../core/time.dart';
 import '../data/store.dart';
 import 'cache_leftovers.dart';
 import 'drive_store.dart';
+import 'drive_transfer.dart';
 import 'export_crypto.dart';
 import 'export_format.dart';
 import 'export_keys.dart';
@@ -98,8 +99,8 @@ class ExportService {
       final zipFile = File(p.join(tmp.path, 'data.zip'));
       final encoder = ZipFileEncoder()..create(zipFile.path);
       encoder.addArchiveFile(ArchiveFile.string('data.json', jsonEncode(data)));
-      progress?.call('整理照片');
-      for (final id in photoIds) {
+      for (final (i, id) in photoIds.indexed) {
+        progress?.call('整理照片 ${i + 1}／${photoIds.length}');
         // 照片只在雲端時先下載;任何一張失敗,整份匯出失敗(備份要嘛完整、要嘛不做)。
         final bytes = await photos.bytesOf(id);
         if (bytes == null) {
@@ -128,14 +129,14 @@ class ExportService {
       progress?.call('上傳到雲端硬碟');
       final name = fileName(DateTime.now());
       final folderId = await cloud.folder(folder);
-      final length = await mff.length();
-      final uploaded = await cloud.upload(folderId, name, mff.openRead(), length, 'application/octet-stream');
+      final uploaded =
+          await cloud.uploadLarge(folderId, name, mff, 'application/octet-stream', progress: _transferStep('上傳到雲端硬碟', progress));
       uploadedId = uploaded.id;
 
       // 匯出後立即驗證:重新讀回、逐段解密,核對紀錄筆數與每張照片都在。
       progress?.call('驗證');
       final back = File(p.join(tmp.path, 'back.mff'));
-      await cloud.downloadToFile(uploaded.id, back);
+      await cloud.downloadLarge(uploaded.id, back, progress: _transferStep('讀回來檢查', progress));
       final backZip = File(p.join(tmp.path, 'back.zip'));
       await MffCrypto.decryptFile(mff: back, out: backZip, key: key.bytes);
       final archive = ZipDecoder().decodeStream(InputFileStream(backZip.path));
@@ -162,11 +163,27 @@ class ExportService {
       throw const ExportProblem('匯出沒有成功，請再試一次。（壞掉的檔案已刪除）');
     } on CloudError catch (e) {
       if (e.isStorageFull) throw const ExportProblem('你的 Google 雲端硬碟空間不足，這次沒有匯出。');
+      if (uploadedId != null && e.kind == 'network') {
+        throw const ExportProblem('匯出檔已經存到雲端硬碟，但是網路中斷，沒有讀回來檢查完。請到網路穩定的地方再匯出一次。');
+      }
       throw ExportProblem(e.message);
     } finally {
       if (await tmp.exists()) await tmp.delete(recursive: true);
     }
   }
+}
+
+/// 把傳了多少變成畫面上的文字,文字有變才回報。
+TransferProgress? _transferStep(String label, void Function(String step)? progress) {
+  if (progress == null) return null;
+  String? last;
+  return (done, total, {waiting = false}) {
+    final percent = total == 0 ? 0 : done * 100 ~/ total;
+    const mb = 1024 * 1024;
+    final size = total >= 10 * mb ? '（${done ~/ mb}／${total ~/ mb} MB）' : '';
+    final text = waiting ? '網路中斷，等恢復後接著傳（已完成 $percent%）' : '$label $percent%$size';
+    if (text != last) progress(last = text);
+  };
 }
 
 class _VerifyFailed implements Exception {

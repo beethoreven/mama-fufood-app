@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 
 /// App 自己的原生程式(android/app/src/main/kotlin/.../DiagnosticsChannel.kt)。
@@ -35,4 +37,27 @@ class PlatformInfo {
   static Future<void> debugCrashNative() => _channel.invokeMethod('debugCrashNative');
 
   static Future<void> debugHangMainThread() => _channel.invokeMethod('debugHangMainThread');
+}
+
+/// 做很久的工作(匯出、匯入、下載全部照片)時讓螢幕保持亮著:螢幕關掉後,有些手機會停住 App 的網路。
+abstract final class ScreenOn {
+  static const _channel = MethodChannel('tw.com.tutorarthur.mamafufood/screen');
+  static var _users = 0;
+
+  static Future<T> during<T>(Future<T> Function() work) async {
+    if (++_users == 1) unawaited(_set(true));
+    try {
+      return await work();
+    } finally {
+      if (--_users == 0) unawaited(_set(false));
+    }
+  }
+
+  static Future<void> _set(bool on) async {
+    try {
+      await _channel.invokeMethod<void>('keepOn', on);
+    } catch (_) {
+      // 做不到就算了,不影響正在做的事
+    }
+  }
 }

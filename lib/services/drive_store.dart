@@ -8,6 +8,7 @@ import 'package:http/io_client.dart';
 
 import '../core/log.dart';
 import 'auth_service.dart';
+import 'drive_transfer.dart';
 
 /// 雲端檔案的基本資料。
 class CloudFile {
@@ -41,6 +42,14 @@ class CloudError implements Exception {
   String toString() => message;
 }
 
+/// 雲端硬碟明確拒絕時(再試也不會好),給使用者看的說明。
+CloudError driveRefusal(int? status, String? reason) {
+  if (status == 404) return const CloudError('not_found', '雲端硬碟上找不到這個檔案');
+  if (reason == 'storageQuotaExceeded') return const CloudError('storage_full', '你的 Google 雲端硬碟空間不足');
+  if (status == 401 || status == 403) return const CloudError('unauthorized', '雲端硬碟的權限不足，請重新登入');
+  return CloudError('other', '雲端硬碟回應錯誤（$status）');
+}
+
 /// 雲端硬碟的操作,包成介面方便測試(測試用 test/services/fake_cloud.dart)。
 ///
 /// - App 專用區(`drive.appdata`,使用者看不到):紀錄同步、匯出檔的金鑰。
@@ -60,8 +69,13 @@ abstract class CloudStore {
 
   Future<CloudFile> upload(String folderId, String name, Stream<List<int>> data, int length, String mime);
 
-  /// 下載到檔案(邊收邊寫,匯出檔可能有幾百 MB,不能整份放進記憶體)。
+  /// 下載到檔案。斷線就失敗,給照片這種小檔用。
   Future<void> downloadToFile(String fileId, File target);
+
+  /// 上傳、下載大檔(匯出檔可能有幾百 MB):斷線會等網路恢復,從斷掉的地方接著傳(見 [DriveTransfer])。
+  Future<CloudFile> uploadLarge(String folderId, String name, File source, String mime, {TransferProgress? progress});
+
+  Future<void> downloadLarge(String fileId, File target, {TransferProgress? progress});
 
   /// 這個檔案現在的資料;雲端沒有了就回 null。在垃圾桶裡的也查得到(見 [CloudFile.trashed])。
   Future<CloudFile?> metadata(String fileId);
@@ -91,7 +105,7 @@ class GoogleDriveStore implements CloudStore {
   static const _fields = 'id,name,size,md5Checksum,trashed,createdTime,appProperties';
   final Map<String, String> _folderCache = {};
 
-  /// 一般操作(列表、讀寫小檔)的時間上限;上傳、下載大檔另外給長一點
+  /// 一般操作(列表、讀寫小檔)的時間上限;上傳、下載照片另外給長一點,匯出檔不限時間(見 [DriveTransfer])
   /// (同步一次只跑一個,一個沒有上限的請求卡住,之後的同步就全部排在它後面)。
   static const _normalTimeout = Duration(seconds: 60);
   static const _transferTimeout = Duration(minutes: 30);
@@ -120,10 +134,7 @@ class GoogleDriveStore implements CloudStore {
       }
       final reason = e.errors.isNotEmpty ? e.errors.first.reason : null;
       AppLog.warn('drive.error', {'status': e.status, 'reason': reason});
-      if (e.status == 404) throw const CloudError('not_found', '雲端硬碟上找不到這個檔案');
-      if (reason == 'storageQuotaExceeded') throw const CloudError('storage_full', '你的 Google 雲端硬碟空間不足');
-      if (e.status == 401 || e.status == 403) throw const CloudError('unauthorized', '雲端硬碟的權限不足，請重新登入');
-      throw CloudError('other', '雲端硬碟回應錯誤（${e.status}）');
+      throw driveRefusal(e.status, reason);
     } on CloudError {
       rethrow;
     } on FileSystemException {
@@ -245,6 +256,18 @@ class GoogleDriveStore implements CloudStore {
           await sink.close();
         }
       }, timeout: _transferTimeout);
+
+  DriveTransfer _transfer() =>
+      DriveTransfer(token: () => auth.driveAccessToken(interactive: interactive), dropToken: auth.dropDriveToken);
+
+  @override
+  Future<CloudFile> uploadLarge(String folderId, String name, File source, String mime, {TransferProgress? progress}) async =>
+      _file(drive.File.fromJson(await _transfer()
+          .upload(folderId: folderId, name: name, source: source, mime: mime, fields: _fields, progress: progress)));
+
+  @override
+  Future<void> downloadLarge(String fileId, File target, {TransferProgress? progress}) =>
+      _transfer().download(fileId, target, progress: progress);
 
   @override
   Future<CloudFile?> metadata(String fileId) async {

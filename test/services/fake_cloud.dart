@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:mama_fufood/services/drive_store.dart';
+import 'package:mama_fufood/services/drive_transfer.dart';
 
 /// 測試用的假雲端硬碟:App 專用區與使用者看得到的資料夾都放在記憶體裡。
 class FakeCloud implements CloudStore {
@@ -114,6 +115,13 @@ class FakeCloud implements CloudStore {
     if (e == null) throw const CloudError('not_found', 'not found');
     await target.writeAsBytes(e.bytes);
   }
+
+  @override
+  Future<CloudFile> uploadLarge(String folderId, String name, File source, String mime, {TransferProgress? progress}) async =>
+      upload(folderId, name, source.openRead(), await source.length(), mime);
+
+  @override
+  Future<void> downloadLarge(String fileId, File target, {TransferProgress? progress}) => downloadToFile(fileId, target);
 
   @override
   Future<CloudFile?> metadata(String fileId) async {

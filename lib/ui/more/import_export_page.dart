@@ -9,6 +9,7 @@ import '../../data/store.dart';
 import '../../services/cache_leftovers.dart';
 import '../../services/export_service.dart';
 import '../../services/import_service.dart';
+import '../../services/platform.dart';
 import '../../state/providers.dart';
 import '../flows.dart';
 import '../theme.dart';
@@ -27,6 +28,7 @@ class ImportExportPage extends ConsumerStatefulWidget {
 
 class _ImportExportPageState extends ConsumerState<ImportExportPage> {
   String? _step;
+  var _exporting = false;
 
   bool get _busy => _step != null;
 
@@ -69,8 +71,13 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
         Row(mainAxisAlignment: MainAxisAlignment.center, children: [
           const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
           const SizedBox(width: 10),
-          Text('$_step…', style: t.bodyMedium),
+          Flexible(child: Text('$_step…', style: t.bodyMedium)),
         ]),
+        if (_exporting) ...[
+          const SizedBox(height: 8),
+          Text('照片多的時候會花比較久。請停在 App 裡，不要切到別的 App 或關掉螢幕。網路中斷時會等恢復後自動接著傳。',
+              textAlign: TextAlign.center, style: t.bodySmall!.copyWith(color: c.warn)),
+        ],
       ],
       const DisclaimerText(Disclaimers.general),
     ]);
@@ -79,11 +86,16 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
   Future<void> _export() async {
     final services = ref.read(servicesProvider);
     if (!await ensureDrive(context, services, '匯出')) return;
-    setState(() => _step = '準備');
+    if (!mounted) return;
+    setState(() {
+      _step = '準備';
+      _exporting = true;
+    });
     try {
-      final result = await services.exporter.run(services.interactiveCloud(), progress: (s) {
-        if (mounted) setState(() => _step = s);
-      });
+      final result = await ScreenOn.during(() => services.exporter.run(services.interactiveCloud(), progress: (s) {
+            if (mounted) setState(() => _step = s);
+          }));
+      if (mounted) setState(() => _step = null);
       if (!mounted) return;
       await showDialog(
         context: context,
@@ -100,7 +112,12 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
       AppLog.error('export.error', e, st);
       if (mounted) _problem('匯出沒有完成', '匯出沒有成功，請再試一次。');
     } finally {
-      if (mounted) setState(() => _step = null);
+      if (mounted) {
+        setState(() {
+          _step = null;
+          _exporting = false;
+        });
+      }
     }
   }
 
@@ -133,15 +150,16 @@ Future<void> importFlow(BuildContext context, WidgetRef ref, void Function(Strin
     await services.importer.checkFile(file);
     if (!context.mounted) return;
     if (!await ensureDrive(context, services, '匯入')) return;
-    plan = await services.importer.prepare(file, services.interactiveCloud(), progress: setStep);
+    final ready = await ScreenOn.during(() => services.importer.prepare(file, services.interactiveCloud(), progress: setStep));
+    plan = ready;
     if (!context.mounted) return;
     setStep(null);
 
     // 第 8 步:先說明,再關閉兩個雲端開關。
     final go = await confirm(context,
         title: '要匯入嗎？',
-        message: '檔案裡有 ${plan.parsed.babies.length} 個寶寶、'
-            '${plan.parsed.babies.fold<int>(0, (n, b) => n + b.records.length)} 筆紀錄。\n\n'
+        message: '檔案裡有 ${ready.parsed.babies.length} 個寶寶、'
+            '${ready.parsed.babies.fold<int>(0, (n, b) => n + b.records.length)} 筆紀錄。\n\n'
             '匯入前會先關閉「紀錄與雲端同步」與「照片存到雲端」。匯入完成後請自行重新開啟，App 會再處理與雲端資料的差異。',
         ok: '匯入');
     if (!go || !context.mounted) return;
@@ -150,12 +168,12 @@ Future<void> importFlow(BuildContext context, WidgetRef ref, void Function(Strin
 
     // 第 9 步:同名寶寶有資料衝突 → 保留舊資料或匯入(直接取代);取代前要輸入寶寶名稱確認。
     final replace = <String, bool>{};
-    for (final m in plan.conflicts) {
+    for (final m in ready.conflicts) {
       if (!context.mounted) return;
       replace[m.file.name] = await _askReplace(context, m.file.name);
     }
     setStep('寫入資料');
-    final summary = await services.importer.apply(plan, replace);
+    final summary = await ScreenOn.during(() => services.importer.apply(ready, replace));
     if (!context.mounted) return;
     await showDialog(
       context: context,

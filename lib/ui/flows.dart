@@ -10,6 +10,7 @@ import '../domain/record.dart';
 import '../services/auth_service.dart';
 import '../services/drive_store.dart';
 import '../services/feedback_service.dart';
+import '../services/platform.dart';
 import '../services/services.dart';
 import '../services/sync_engine.dart';
 import '../state/providers.dart';
@@ -150,7 +151,7 @@ Future<void> _turnPhotosOff(BuildContext context, Services services) async {
             '關閉後，新照片只存在手機上；已經在雲端硬碟的照片會留著。',
         ok: bytes == 0 ? '關閉' : '下載並關閉');
     if (!ok) return;
-    final missing = await services.photos.bringAllBack();
+    final missing = await ScreenOn.during(services.photos.bringAllBack);
     if (context.mounted) {
       toast(context, missing == 0 ? '已關閉，照片都在手機上了' : '已關閉，照片都在手機上了，只有 $missing 張在雲端硬碟裡找不到');
     }

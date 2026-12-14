@@ -101,6 +101,31 @@ abstract final class Timing {
   static const crashPromptGap = Duration(days: 1);
 }
 
+/// 大檔(匯出檔)的上傳與下載。
+abstract final class TransferSpec {
+  /// 一段 8 MB(要是 256 KB 的倍數)。每段都要等雲端回覆,太小會很慢。
+  static const chunk = 8 * 1024 * 1024;
+
+  /// 這麼久完全沒有動靜,就當作連線斷了。
+  static const quiet = Duration(minutes: 2);
+
+  /// 連線斷掉後每次等多久再試;有進度就重新算,連續這麼多次都沒有進度才放棄(斷網時大約 4 分鐘)。
+  static const waits = [
+    Duration(seconds: 1),
+    Duration(seconds: 2),
+    Duration(seconds: 4),
+    Duration(seconds: 8),
+    Duration(seconds: 15),
+    Duration(seconds: 30),
+    Duration(seconds: 30),
+    Duration(seconds: 30),
+    Duration(seconds: 30),
+    Duration(seconds: 30),
+    Duration(seconds: 30),
+    Duration(seconds: 30),
+  ];
+}
+
 abstract final class PhotoSpec {
   /// 照片一律重新壓縮成 JPEG:長邊 1280 像素、品質 80,移除拍攝地點等附帶資訊(第 13 節)。
   static const longEdge = 1280;
