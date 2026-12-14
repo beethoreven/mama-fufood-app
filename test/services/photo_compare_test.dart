@@ -117,6 +117,37 @@ void main() {
       expect(entry('我的照片').trashed, isFalse);
     });
 
+    test('按「現在同步」：當天對過了也馬上再對；沒存滿 7 天的一樣不丟', () async {
+      final used = await a.addWithPhoto();
+      final orphan = newId();
+      await cloud.upload('x', '$orphan.jpg', Stream.value([1]), 1, 'image/jpeg');
+      await a.syncAll();
+      entry(used).trashed = true; // 使用者在雲端硬碟丟掉的
+
+      await a.photos.processCloud();
+      expect(entry(used).trashed, isTrue, reason: '自動的一天只對一次');
+
+      await a.photos.compareNow();
+      expect(entry(used).trashed, isFalse);
+      expect(entry(orphan).trashed, isFalse);
+
+      ageAll();
+      await a.photos.processCloud();
+      expect(entry(orphan).trashed, isFalse, reason: '按一次只多對一次');
+      await a.photos.compareNow();
+      expect(entry(orphan).trashed, isTrue);
+      expect(entry(used).trashed, isFalse);
+    });
+
+    test('自動對帳還在跑的時候按「現在同步」：跑完再對一次', () async {
+      final used = await a.addWithPhoto();
+      await a.syncAll();
+      final auto = a.photos.processCloud();
+      entry(used).trashed = true;
+      await Future.wait([auto, a.photos.compareNow()]);
+      expect(entry(used).trashed, isFalse);
+    });
+
     test('紀錄沒有到齊、紀錄同步沒開、別的帳號、手機上還沒有紀錄：都不對帳', () async {
       await a.addWithPhoto();
       await a.syncAll();
@@ -130,6 +161,7 @@ void main() {
       Future<void> tryCompare() async {
         await b.store.setSetting(Keys.photosComparedDay, null);
         await b.photos.processCloud();
+        await b.photos.compareNow();
         expect(entry(late).trashed, isFalse);
         expect(await b.store.getSetting(Keys.photosComparedDay), isNull);
       }

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -190,6 +192,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             title: const Text('現在同步'),
             onTap: () async {
               await services.sync.syncNow(reason: 'manual');
+              // 不看 reason:按的時候如果正好在自動同步,syncNow 會直接等那一次,不會有 manual。
+              // 照片可能要傳很久,不等它。
+              if (services.sync.state == SyncState.ok) unawaited(services.photos.compareNow());
               if (!context.mounted) return;
               toast(context, services.sync.state == SyncState.ok ? '同步完成' : '同步沒有成功，稍後會自動重試');
             },

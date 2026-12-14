@@ -330,6 +330,14 @@ class PhotoService {
     });
   }
 
+  var _compareAsked = false;
+
+  /// 使用者按了「現在同步」:馬上和雲端對帳,不管今天對過了沒有;其他條件都一樣。
+  Future<void> compareNow() {
+    _compareAsked = true;
+    return processCloud();
+  }
+
   Future<void> _cloudRound() async {
     try {
       final c = cloud();
@@ -449,7 +457,7 @@ class PhotoService {
     });
   }
 
-  /// 一天一次,紀錄都到齊之後:雲端的照片和紀錄比對,不管是哪一支手機上傳的。
+  /// 一天一次(使用者按「現在同步」時不限,見 [compareNow]),紀錄都到齊之後:雲端的照片和紀錄比對,不管是哪一支手機上傳的。
   ///
   /// - 沒有紀錄在用,而且存了 [Timing.cloudUnusedKeep] 以上:丟進雲端硬碟的垃圾桶。
   /// - 還在用,卻在垃圾桶:還原。
@@ -457,9 +465,11 @@ class PhotoService {
   ///
   /// 只看檔名是隨機編號的照片;使用者自己放的檔案、匯出檔都不碰。
   Future<void> _compareWithCloud(CloudStore c) async {
+    final asked = _compareAsked;
+    _compareAsked = false;
     if (!await recordsSynced()) return;
     final today = '${TimeRules.taipeiToday()}';
-    if (await store.getSetting(Keys.photosComparedDay) == today) return;
+    if (!asked && await store.getSetting(Keys.photosComparedDay) == today) return;
     // 一張都沒有在用的時候不比:剛重裝、紀錄還沒回來時,會把雲端的照片全部當成沒人用。
     if ((await store.photosInUse()).isEmpty) return;
     // ★ 先列雲端的檔案、再確認紀錄到齊、最後才看哪些在用:列完之後才出現的照片不會被判斷到。
