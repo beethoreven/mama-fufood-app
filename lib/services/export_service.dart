@@ -6,7 +6,9 @@ import 'package:drift/drift.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../core/constants.dart';
 import '../core/log.dart';
+import '../core/parallel.dart';
 import '../core/time.dart';
 import '../data/store.dart';
 import 'cache_leftovers.dart';
@@ -94,29 +96,38 @@ class ExportService {
     try {
       progress?.call('整理資料');
       final data = await buildData();
-      final photoIds = [
+      // 不重複(格式上一張照片只屬於一筆紀錄,這裡再保險一次):同時下載同一張會寫同一個檔案。
+      final photoIds = {
         for (final b in data['babies'] as List)
           for (final r in (b as Map)['records'] as List)
             for (final path in (r as Map)['photos'] as List) RegExp(r'photos/(.+)\.jpg').firstMatch(path as String)!.group(1)!,
-      ];
+      }.toList();
       final zipFile = File(p.join(tmp.path, 'data.zip'));
       final encoder = ZipFileEncoder()..create(zipFile.path);
       encoder.addArchiveFile(ArchiveFile.string('data.json', jsonEncode(data)));
-      for (final (i, id) in photoIds.indexed) {
-        progress?.call('整理照片 ${i + 1}／${photoIds.length}');
+      var done = 0;
+      void tell() => progress?.call('整理照片 $done／${photoIds.length}');
+      final inTurn = OneAtATime();
+      tell();
+      try {
         // 照片只在雲端時先下載,斷線會等恢復再試;任何一張還是失敗,整份匯出失敗(備份要嘛完整、要嘛不做)。
-        final bytes = await photos.bytesOf(id,
-            patience: patience(), waiting: () => progress?.call('網路中斷，等恢復後接著下載照片（${i + 1}／${photoIds.length}）'));
-        if (bytes == null) {
-          await encoder.close();
-          throw const ExportProblem('有照片無法從雲端下載，這次沒有匯出。請確認網路後再試。');
-        }
-        final f = File(p.join(tmp.path, '$id.jpg'));
-        await f.writeAsBytes(bytes);
-        await encoder.addFile(f, 'photos/$id.jpg', ZipFileEncoder.store);
-        await f.delete();
+        // 同時下載好幾張:一張才幾百 KB,一張接一張的話,時間大多花在等雲端回覆。
+        await together(photoIds, TransferSpec.photosAtOnce, (id) async {
+          final bytes = await photos.bytesOf(id,
+              patience: patience(),
+              waiting: () => progress?.call('網路中斷，等恢復後接著下載照片（已完成 $done／${photoIds.length}）'));
+          if (bytes == null) throw const ExportProblem('有照片無法從雲端下載，這次沒有匯出。請確認網路後再試。');
+          final f = File(p.join(tmp.path, '$id.jpg'));
+          await f.writeAsBytes(bytes);
+          // ★ 放進壓縮檔一定要一張一張來,同時寫會互相蓋壞。
+          await inTurn(() => encoder.addFile(f, 'photos/$id.jpg', ZipFileEncoder.store));
+          await f.delete();
+          done++;
+          tell();
+        });
+      } finally {
+        await encoder.close(); // 這時候沒有人還在寫了
       }
-      await encoder.close();
 
       progress?.call('加密');
       void waiting() => progress?.call('網路中斷，等恢復後接著做');

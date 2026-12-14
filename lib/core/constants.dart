@@ -109,6 +109,9 @@ abstract final class TransferSpec {
   /// 一段 8 MB(要是 256 KB 的倍數)。每段都要等雲端回覆,太小會很慢。
   static const chunk = 8 * 1024 * 1024;
 
+  /// 匯出時同時下載幾張照片。
+  static const photosAtOnce = 6;
+
   /// 這麼久完全沒有動靜,就當作連線斷了。
   static const quiet = Duration(minutes: 2);
 

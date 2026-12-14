@@ -42,6 +42,9 @@ class FakeCloud implements CloudStore {
   /// 查一個檔案的資料之前做的事。
   Future<void> Function(String name)? beforeMetadata;
 
+  /// 下載一個檔案之前做的事。
+  Future<void> Function()? beforeDownload;
+
   /// 接下來這麼多次下載會斷線,之後就恢復。
   int brokenDownloads = 0;
 
@@ -113,6 +116,7 @@ class FakeCloud implements CloudStore {
   @override
   Future<void> downloadToFile(String fileId, File target) async {
     _check();
+    await beforeDownload?.call();
     if (brokenDownloads > 0) {
       brokenDownloads--;
       throw const CloudError('network', '無法連上 Google 雲端硬碟，請確認網路後再試');

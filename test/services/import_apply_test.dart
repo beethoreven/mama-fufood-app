@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mama_fufood/core/constants.dart';
+import 'package:mama_fufood/core/text.dart';
 import 'package:mama_fufood/data/database.dart';
 import 'package:mama_fufood/data/store.dart';
 import 'package:mama_fufood/domain/record.dart';
@@ -138,6 +140,40 @@ void main() {
           exporter().run(cloud, progress: (_) => worked = worked || left().any((f) => f.endsWith('out.mff'))), throwsA(isA<ExportProblem>()));
       expect(worked, isTrue, reason: '上傳前工作檔真的在');
       expect(left(), isEmpty, reason: '上傳時失敗');
+    });
+
+    test('同時下載好幾張，每一張放進去都是完整的', () async {
+      final ids = [for (var i = 0; i < 20; i++) newId()];
+      for (final (i, id) in ids.indexed) {
+        cloud.files['many$i'] = FakeEntry('$id.jpg', List.filled(500 + i, i), {}, appData: false);
+      }
+      for (var i = 0; i < 20; i += 3) {
+        await addRecord(store, photoIds: ids.sublist(i, i + 3 > 20 ? 20 : i + 3));
+      }
+      var now = 0, most = 0;
+      cloud.beforeDownload = () async {
+        if (++now > most) most = now;
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+        now--;
+      };
+      final steps = <String>[];
+      final done = await exporter().run(cloud, progress: steps.add);
+      cloud.beforeDownload = null;
+      expect(done.photos, 21, reason: '20 張加上原本那一張');
+      expect(most, TransferSpec.photosAtOnce);
+      expect(steps, containsAllInOrder(['整理照片 0／21', '整理照片 21／21']));
+
+      final f = File('${root.path}/many.mff');
+      await f.writeAsBytes(cloud.files.values.singleWhere((e) => e.name == done.fileName).bytes);
+      final plan = await importer.prepare(f, cloud);
+      for (final (i, id) in ids.indexed) {
+        final packed = [
+          for (final e in root.listSync(recursive: true))
+            if (e is File && e.path.contains(CacheLeftovers.importPrefix) && e.path.endsWith('$id.jpg')) e,
+        ];
+        expect(packed.single.readAsBytesSync(), List.filled(500 + i, i));
+      }
+      await importer.cleanup(plan);
     });
 
     test('下載時斷線：等恢復後接著做，匯出成功', () async {
