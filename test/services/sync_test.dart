@@ -375,4 +375,34 @@ void main() {
     }
     expect(a.asked + b.asked, 0);
   });
+
+  test('編輯時紀錄已經在另一支手機刪除：儲存後會存回來，兩支手機都看得到，不會悄悄消失', () async {
+    final cloud = FakeCloud();
+    final a = Phone(cloud), b = Phone(cloud);
+    await a.enable();
+    final baby = await a.store.addBaby('小寶');
+    final r = await a.add(baby.seq, note: '原本的');
+    await a.sync.syncNow(reason: 'test');
+    await b.enable();
+    await b.sync.syncNow(reason: 'test');
+
+    await b.store.deleteRecord(r.id);
+    await b.sync.syncNow(reason: 'test');
+    await a.sync.syncNow(reason: 'test');
+    expect(await a.all(baby.seq), isEmpty);
+
+    expect(await a.store.saveRecord(r, isNew: false), isTrue);
+    await a.sync.syncNow(reason: 'test');
+    await b.sync.syncNow(reason: 'test');
+    expect((await a.all(baby.seq)).single.note, '原本的');
+    expect((await b.all(baby.seq)).single.note, '原本的');
+  });
+
+  test('編輯時整個寶寶已經在另一支手機刪除：說明沒有儲存，不會假裝成功', () async {
+    final a = Phone(FakeCloud());
+    final baby = await a.store.addBaby('小寶');
+    final r = await a.add(baby.seq);
+    await a.store.deleteBabyLocal(baby.seq);
+    await expectLater(a.store.saveRecord(r, isNew: false), throwsA(isA<InputProblem>()));
+  });
 }

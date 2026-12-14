@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import '../core/log.dart';
 import '../core/time.dart';
 import '../data/store.dart';
+import 'cache_leftovers.dart';
 import 'drive_store.dart';
 import 'export_crypto.dart';
 import 'export_format.dart';
@@ -83,7 +84,7 @@ class ExportService {
   }
 
   Future<ExportResult> run(CloudStore cloud, {void Function(String step)? progress}) async {
-    final tmp = Directory(p.join((await getTemporaryDirectory()).path, 'export_${DateTime.now().millisecondsSinceEpoch}'));
+    final tmp = Directory(p.join((await getTemporaryDirectory()).path, '${CacheLeftovers.exportPrefix}${DateTime.now().millisecondsSinceEpoch}'));
     await tmp.create(recursive: true);
     String? uploadedId;
     try {

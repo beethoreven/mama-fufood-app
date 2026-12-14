@@ -26,6 +26,8 @@ Future<void> main() async {
   // 只支援直向;平板、摺疊機、橫向之後再擴充。
   await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
   final services = await Services.create();
+  // 清掉上次留下的暫存檔;不擋畫面。
+  unawaited(services.housekeeping.onStart());
   runApp(ProviderScope(
     overrides: [servicesProvider.overrideWithValue(services)],
     child: const MamaFufoodApp(),

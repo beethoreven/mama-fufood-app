@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:mama_fufood/services/drive_store.dart';
 
 /// 測試用的假雲端硬碟:App 專用區與使用者看得到的資料夾都放在記憶體裡。
@@ -9,6 +10,12 @@ class FakeCloud implements CloudStore {
   final Map<String, FakeEntry> files = {};
   var _next = 0;
   bool offline = false;
+
+  /// 雲端不回報 MD5。
+  bool noMd5 = false;
+
+  /// 使用者看得到的資料夾裡的檔名。
+  List<String> get visible => [for (final e in files.values) if (!e.appData && !e.trashed) e.name];
 
   /// 下載永遠不回應(模擬網路卡住)。
   bool hangDownloads = false;
@@ -68,7 +75,7 @@ class FakeCloud implements CloudStore {
       bytes.addAll(chunk);
     }
     final id = _id();
-    files[id] = FakeEntry(name, bytes, {}, appData: false, folder: folderId);
+    files[id] = FakeEntry(name, bytes, {}, appData: false, folder: folderId)..hideMd5 = noMd5;
     return files[id]!.toCloud(id);
   }
 
@@ -89,12 +96,21 @@ class FakeCloud implements CloudStore {
   }
 
   @override
-  Future<CloudFile?> findByName(String folderId, String name) async {
+  Future<CloudFile?> findByName(String name) async {
     _check();
     for (final e in files.entries) {
-      if (!e.value.appData && e.value.folder == folderId && e.value.name == name) return e.value.toCloud(e.key);
+      if (!e.value.appData && !e.value.trashed && e.value.name == name) return e.value.toCloud(e.key);
     }
     return null;
+  }
+
+  @override
+  Future<List<CloudFile>> listPhotos() async {
+    _check();
+    return [
+      for (final e in files.entries)
+        if (!e.value.appData && !e.value.trashed && e.value.name.endsWith('.jpg')) e.value.toCloud(e.key),
+    ];
   }
 
   @override
@@ -112,6 +128,14 @@ class FakeEntry {
   final Map<String, String> props;
   final bool appData;
   final String? folder;
+  bool trashed = false;
+  bool hideMd5 = false;
 
-  CloudFile toCloud(String id) => CloudFile(id: id, name: name, size: bytes.length, props: Map.of(props));
+  CloudFile toCloud(String id) => CloudFile(
+      id: id,
+      name: name,
+      size: bytes.length,
+      md5: hideMd5 ? null : crypto.md5.convert(bytes).toString(),
+      trashed: trashed,
+      props: Map.of(props));
 }

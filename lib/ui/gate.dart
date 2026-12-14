@@ -54,7 +54,9 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       AppLog.info('app.resumed');
-      unawaited(ref.read(servicesProvider).onForeground());
+      final services = ref.read(servicesProvider);
+      unawaited(services.housekeeping.onReturn());
+      unawaited(services.onForeground());
     }
   }
 

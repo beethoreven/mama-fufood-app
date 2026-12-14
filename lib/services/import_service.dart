@@ -9,11 +9,13 @@ import 'package:path_provider/path_provider.dart';
 
 import '../core/constants.dart';
 import '../core/log.dart';
+import '../core/text.dart';
 import '../core/time.dart';
 import '../data/database.dart';
 import '../data/store.dart';
 import '../domain/record.dart';
 import 'api_client.dart';
+import 'cache_leftovers.dart';
 import 'drive_store.dart';
 import 'export_crypto.dart';
 import 'export_format.dart';
@@ -96,7 +98,7 @@ class ImportService {
   /// 第 3~7 步:找金鑰、解密、解壓縮、(必要時)轉換格式、檢查內容。
   Future<ImportPlan> prepare(File file, CloudStore cloud, {void Function(String step)? progress}) async {
     final header = await checkFile(file);
-    final dir = Directory(p.join((await getTemporaryDirectory()).path, 'import_${DateTime.now().millisecondsSinceEpoch}'));
+    final dir = Directory(p.join((await getTemporaryDirectory()).path, '${CacheLeftovers.importPrefix}${DateTime.now().millisecondsSinceEpoch}'));
     await dir.create(recursive: true);
     try {
       progress?.call('讀取金鑰');
@@ -201,55 +203,84 @@ class ImportService {
   Future<ImportSummary> apply(ImportPlan plan, Map<String, bool> replace) async {
     final db = store.db;
     final now = TimeRules.now().toUtc().millisecondsSinceEpoch;
-    var babies = 0, records = 0, skipped = 0;
-    final photoWrites = <(String, String)>[];
-    final replacedPhotos = <String>[];
-    await db.transaction(() async {
-      for (final m in plan.matches) {
-        int seq;
-        if (m.localSeq == null) {
-          seq = (await store.addBaby(m.file.name)).seq;
-        } else {
-          seq = m.localSeq!;
-          if (m.conflict && replace[m.file.name] != true) {
-            skipped++;
-            continue;
-          }
-          if (m.conflict) {
-            // 取代:不做整合,手機上這個寶寶的紀錄全部換成匯入檔的。
-            final old = await (db.select(db.records)..where((r) => r.babySeq.equals(seq))).get();
-            final oldPhotos = [for (final r in old) if (r.photoIds.isNotEmpty) ...r.photoIds.split(',')];
-            await (db.update(db.records)..where((r) => r.babySeq.equals(seq)))
-                .write(RecordsCompanion(deleted: const Value(true), dirty: const Value(true), updatedAt: Value(now), photoIds: const Value('')));
-            replacedPhotos.addAll(oldPhotos);
-          }
+    final owner = {for (final r in await db.select(db.records).get()) r.id: r.babySeq};
+    final chosen = <(BabyMatch, List<FeedRecord>)>[];
+    final photoIds = <String>{};
+    var records = 0, skipped = 0;
+    for (final m in plan.matches) {
+      if (m.conflict && replace[m.file.name] != true) {
+        skipped++;
+        continue;
+      }
+      final list = <FeedRecord>[];
+      for (final r in m.file.records) {
+        // 同一個編號在手機上屬於另一個寶寶(匯出之後改過名字):改名就是另一個寶寶,
+        // 匯入的要用新的編號,不能把那個寶寶的紀錄搬走。
+        final taken = owner.containsKey(r.id) && owner[r.id] != m.localSeq;
+        final photoOf = {for (final ph in r.photoIds) ph: taken ? newId() : ph};
+        list.add(taken ? _withNewIds(r, photoOf.values.toList()) : r);
+        for (final MapEntry(key: from, value: to) in photoOf.entries) {
+          // 照片檔先寫好,再寫紀錄:中途被關掉或寫不進去時,不會有紀錄卻沒有照片。
+          await photos.writeImported(to, await File(p.join(plan.dir.path, '$from.jpg')).readAsBytes());
+          photoIds.add(to);
         }
-        babies++;
-        for (final r in m.file.records) {
+      }
+      chosen.add((m, list));
+      records += list.length;
+    }
+    final replacedPhotos = <String>{};
+    await db.transaction(() async {
+      for (final (m, list) in chosen) {
+        final seq = m.localSeq ?? (await store.addBaby(m.file.name)).seq;
+        if (m.conflict) {
+          // 取代:不做整合,手機上這個寶寶的紀錄全部換成匯入檔的。
+          final old = await (db.select(db.records)..where((r) => r.babySeq.equals(seq))).get();
+          replacedPhotos.addAll([for (final r in old) if (r.photoIds.isNotEmpty) ...r.photoIds.split(',')]);
+          await (db.update(db.records)..where((r) => r.babySeq.equals(seq)))
+              .write(RecordsCompanion(deleted: const Value(true), dirty: const Value(true), updatedAt: Value(now), photoIds: const Value('')));
+        }
+        for (final r in list) {
           await db.into(db.records).insertOnConflictUpdate(_row(r, seq, now));
           for (final ph in r.photoIds) {
-            photoWrites.add((ph, r.id));
+            await photos.registerImported(ph, r.id);
           }
-          records++;
         }
       }
       await store.setSetting(Keys.weekStart, plan.parsed.weekStart);
       await store.setSetting(Keys.theme, plan.parsed.theme);
     });
+    await photos.markUnseen(photoIds);
     // 交易成功之後才刪被取代的舊照片(交易失敗時,舊紀錄還用得到它們)。
-    for (final id in replacedPhotos) {
+    // ★ 只刪沒有紀錄在用的:匯入檔裡多半就是同一批照片。
+    final used = await store.photosInUse();
+    for (final id in replacedPhotos.where((id) => !used.containsKey(id))) {
       await photos.remove(id);
-    }
-    for (final (photoId, recordId) in photoWrites) {
-      final f = File(p.join(plan.dir.path, '$photoId.jpg'));
-      if (await f.exists()) await photos.importPhoto(photoId, recordId, await f.readAsBytes());
     }
     // 匯入後顯示序號最小的寶寶(序號 1 可能已經刪掉、不再使用)。
     final all = await store.babies();
     if (all.isNotEmpty) await store.setSetting(Keys.currentBaby, '${all.first.seq}');
-    AppLog.info('import.done', {'babies': babies, 'records': records, 'skipped': skipped});
-    return ImportSummary(babies: babies, records: records, skipped: skipped);
+    AppLog.info('import.done', {'babies': chosen.length, 'records': records, 'skipped': skipped});
+    return ImportSummary(babies: chosen.length, records: records, skipped: skipped);
   }
+
+  static FeedRecord _withNewIds(FeedRecord r, List<String> photoIds) => FeedRecord(
+        id: newId(),
+        babySeq: r.babySeq,
+        timeUtcMs: r.timeUtcMs,
+        tzOffsetMinutes: r.tzOffsetMinutes,
+        foodId: r.foodId,
+        preparedCenti: r.preparedCenti,
+        preparedUnitId: r.preparedUnitId,
+        eatenCenti: r.eatenCenti,
+        eatenUnitId: r.eatenUnitId,
+        allergy: r.allergy,
+        reaction: r.reaction,
+        digestive: r.digestive,
+        note: r.note,
+        photoIds: photoIds,
+        createdAtMs: r.createdAtMs,
+        updatedAtMs: r.updatedAtMs,
+      );
 
   RecordsCompanion _row(FeedRecord r, int seq, int now) => RecordsCompanion.insert(
         id: r.id,

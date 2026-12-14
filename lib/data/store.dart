@@ -225,13 +225,22 @@ class Store {
     return row == null ? null : recordFromRow(row);
   }
 
+  /// 還有紀錄在用的照片:照片編號 → 紀錄編號。
+  Future<Map<String, String>> photosInUse() async {
+    final rows = await (db.select(db.records)..where((r) => r.deleted.equals(false) & r.photoIds.equals('').not())).get();
+    return {for (final r in rows) for (final id in r.photoIds.split(',')) id: r.id};
+  }
+
   Future<int> countOnDay(int babySeq, Day day, {String? exceptId}) async {
     final rows = await (_live(babySeq)..where((r) => r.localDay.equals('$day'))).get();
     return rows.where((r) => r.id != exceptId).length;
   }
 
   /// 新增或修改一筆紀錄。檢查:分組/食材必選(畫面先擋)、目標日期已滿 10 筆就報錯。
-  Future<void> saveRecord(FeedRecord r, {required bool isNew}) async {
+  ///
+  /// 回傳 true:修改的時候,這筆紀錄已經在另一支手機上刪除,用剛剛的內容存回來了
+  /// (使用者剛輸入的內容不能悄悄消失)。
+  Future<bool> saveRecord(FeedRecord r, {required bool isNew}) async {
     if (await countOnDay(r.babySeq, r.day, exceptId: isNew ? null : r.id) >= Limits.recordsPerDay) {
       throw const InputProblem('這一天已經有 ${Limits.recordsPerDay} 筆紀錄了');
     }
@@ -260,9 +269,12 @@ class Store {
     );
     if (isNew) {
       await db.into(db.records).insert(companion.copyWith(createdAt: Value(now)));
-    } else {
-      await (db.update(db.records)..where((x) => x.id.equals(r.id))).write(companion);
+      return false;
     }
+    final before = await (db.select(db.records)..where((x) => x.id.equals(r.id))).getSingleOrNull();
+    if (before == null) throw const InputProblem('這個寶寶已經在另一支手機上刪除，沒有儲存');
+    await (db.update(db.records)..where((x) => x.id.equals(r.id))).write(companion.copyWith(deleted: const Value(false)));
+    return before.deleted;
   }
 
   /// 刪除用標記(避免同步後「復活」),照片另外處理。

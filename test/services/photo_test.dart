@@ -7,28 +7,16 @@ import 'package:mama_fufood/data/database.dart';
 import 'package:mama_fufood/data/store.dart';
 import 'package:mama_fufood/services/photo_service.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
-import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 
 import 'fake_cloud.dart';
-
-class _TempPaths extends PathProviderPlatform with MockPlatformInterfaceMixin {
-  _TempPaths(this.root);
-
-  final String root;
-
-  @override
-  Future<String?> getApplicationSupportPath() async => '$root/support';
-
-  @override
-  Future<String?> getTemporaryPath() async => '$root/tmp';
-}
+import 'photo_helpers.dart';
 
 void main() {
   late Directory root;
 
   setUp(() async {
     root = await Directory.systemTemp.createTemp('mff_photo_');
-    PathProviderPlatform.instance = _TempPaths(root.path);
+    PathProviderPlatform.instance = TempPaths(root.path);
   });
 
   tearDown(() => root.delete(recursive: true));
@@ -40,6 +28,7 @@ void main() {
     final photos = PhotoService(store,
         cloud: () => cloud, cloudEnabled: () async => true, loadTimeout: const Duration(milliseconds: 300));
     final uploaded = await cloud.upload('folder', 'p1.jpg', Stream.value([1, 2, 3]), 3, 'image/jpeg');
+    await addRecord(store, photoIds: ['p1']);
     await store.db.into(store.db.photos).insert(PhotosCompanion.insert(
         id: 'p1', recordId: 'r1', createdAt: 0, hasLocal: const Value(false), cloudFileId: Value(uploaded.id)));
 

@@ -477,6 +477,11 @@ class _RecordDialogState extends ConsumerState<RecordDialog> {
                   setState(() => _busy = true);
                   try {
                     final picked = await photos.pick(Limits.photosPerRecord - d.photos.length);
+                    // 等待的時候已經取消或關掉這個視窗:這些照片用不到了。
+                    if (!mounted || !identical(d, _draft)) {
+                      await photos.discardDraft(picked);
+                      return;
+                    }
                     setState(() => d.photos = [...d.photos, ...picked]);
                   } catch (e, st) {
                     AppLog.error('photo.pick_failed', e, st);
@@ -519,6 +524,7 @@ class _RecordDialogState extends ConsumerState<RecordDialog> {
     if (remove != true || !mounted) return;
     if (!_readOnly) {
       setState(() => d.photos = d.photos.where((x) => x.id != p.id).toList());
+      await service.discardDraft([p]); // 剛選的、還沒存檔的:拿掉就不能復原,檔案也不留
       return;
     }
     final ok = await confirm(context, title: '刪除這張照片？', message: '刪除後無法復原。', ok: '刪除', danger: true);
@@ -533,6 +539,10 @@ class _RecordDialogState extends ConsumerState<RecordDialog> {
     final services = ref.read(servicesProvider);
     final store = ref.read(storeProvider);
     try {
+      if (await store.record(original.id) == null) {
+        if (mounted) _gone();
+        return;
+      }
       final keep = [for (final id in original.photoIds) if (id != photoId) id];
       final updated = FeedRecord(
         id: original.id,
@@ -593,6 +603,12 @@ class _RecordDialogState extends ConsumerState<RecordDialog> {
     ]);
   }
 
+  /// 這筆紀錄已經在另一支手機上刪除。
+  void _gone() {
+    toast(context, '這筆紀錄已經在另一支手機上刪除了');
+    Navigator.pop(context);
+  }
+
   Future<void> _startEdit() async {
     setState(() => _busy = true);
     // 進入修改時先比對雲端版本;沒開同步或連不上就用手機上的版本。
@@ -601,11 +617,14 @@ class _RecordDialogState extends ConsumerState<RecordDialog> {
     if (changed) {
       final r = await ref.read(storeProvider).record(widget.recordId!);
       final catalog = await ref.read(catalogProvider.future);
-      if (r != null) {
-        _original = r;
-        _setDraft(_fromRecord(r, catalog));
-        if (mounted) toast(context, '雲端有比較新的版本，已經更新成最新的內容');
+      if (!mounted) return;
+      if (r == null) {
+        _gone();
+        return;
       }
+      _original = r;
+      _setDraft(_fromRecord(r, catalog));
+      toast(context, '雲端有比較新的版本，已經更新成最新的內容');
     }
     setState(() {
       _busy = false;
@@ -681,15 +700,17 @@ class _RecordDialogState extends ConsumerState<RecordDialog> {
       if (await store.countOnDay(widget.babySeq, draftRecord.day, exceptId: isNew ? null : id) >= Limits.recordsPerDay) {
         throw const InputProblem('這一天已經有 ${Limits.recordsPerDay} 筆紀錄了');
       }
-      await store.db.transaction(() async {
+      final restored = await store.db.transaction(() async {
         await services.photos.stageDraft(recordId: id, photos: d.photos);
-        await store.saveRecord(draftRecord, isNew: isNew);
+        return store.saveRecord(draftRecord, isNew: isNew);
       });
       await services.photos.afterCommit(photos: d.photos, previous: _original?.photoIds ?? const []);
       AppLog.info(isNew ? 'record.added' : 'record.updated', {'photos': d.photos.length});
       services.sync.requestSoon();
       // 新增或修改,儲存成功都直接關掉。
-      if (mounted) Navigator.pop(context);
+      if (!mounted) return;
+      if (restored) toast(context, '這筆紀錄在另一支手機上被刪除了，已經用你剛剛的內容存回來');
+      Navigator.pop(context);
     } on InputProblem catch (e) {
       if (mounted) toast(context, e.message);
     } catch (e, st) {
@@ -741,7 +762,28 @@ class _PhotoThumbState extends State<PhotoThumb> {
     if (old.photo.id != widget.photo.id) _load();
   }
 
+  bool _retried = false;
+
   void _load() => _file = widget.photo.file != null ? Future.value(widget.photo.file) : widget.service.resolve(widget.photo.id);
+
+  Widget _placeholder() => Container(
+        color: context.colors.surface2,
+        padding: const EdgeInsets.all(6),
+        alignment: Alignment.center,
+        child: Text('照片目前\n無法顯示', textAlign: TextAlign.center, style: Theme.of(context).textTheme.labelSmall),
+      );
+
+  /// 剛好在顯示之前,檔案上傳完被搬走了(或讀不出來):重新找一次,再不行才說無法顯示。
+  Widget _unreadable(File f) {
+    if (!_retried && widget.photo.file == null) {
+      _retried = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        await FileImage(f).evict(); // 不清掉的話,Flutter 會一直記得上次失敗
+        if (mounted) setState(_load);
+      });
+    }
+    return _placeholder();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -754,15 +796,8 @@ class _PhotoThumbState extends State<PhotoThumb> {
           return Container(color: c.surface2, child: const Center(child: CircularProgressIndicator(strokeWidth: 2)));
         }
         final f = snap.data;
-        if (f == null) {
-          return Container(
-            color: c.surface2,
-            padding: const EdgeInsets.all(6),
-            alignment: Alignment.center,
-            child: Text('照片目前\n無法顯示', textAlign: TextAlign.center, style: Theme.of(context).textTheme.labelSmall),
-          );
-        }
-        return Image.file(f, fit: fit, cacheWidth: fit == BoxFit.cover ? 256 : null);
+        if (f == null) return _placeholder();
+        return Image.file(f, fit: fit, cacheWidth: fit == BoxFit.cover ? 256 : null, errorBuilder: (_, _, _) => _unreadable(f));
       },
     );
   }

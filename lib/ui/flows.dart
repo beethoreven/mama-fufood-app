@@ -39,7 +39,7 @@ Future<void> afterSignIn(BuildContext context, Services services) async {
         builder: (ctx) => AlertDialog(
           title: const Text('換了 Google 帳號'),
           content: const Text('這次登入的帳號和上次同步的帳號不同，已經先關閉「紀錄與雲端同步」和「照片存到雲端」。\n\n'
-              '舊帳號雲端硬碟裡的照片，換帳號後看不到。要用這個帳號同步的話，請到 App 設定重新打開，'
+              '舊帳號雲端硬碟裡的照片，換帳號後不能下載來看（最近 7 天看過的可能還看得到）。要用這個帳號同步的話，請到 App 設定重新打開，'
               'App 會比對手機和雲端的資料。'),
           actions: [FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('知道了'))],
         ),
@@ -57,7 +57,7 @@ Future<void> signOutFlow(BuildContext context, Services services) async {
     final ok = await confirm(context,
         title: '要登出嗎？',
         message: '登出後雲端同步會暫停：還沒上傳的修改與照片留在手機上，重新登入同一個帳號後會繼續上傳；'
-            '已經存到雲端的照片，重新登入前看不到。',
+            '已經存到雲端的照片，重新登入前不能下載來看（最近 7 天看過的可能還看得到）。',
         ok: '登出');
     if (!ok) return;
   }
@@ -240,11 +240,21 @@ Future<void> deleteBabyFlow(BuildContext context, WidgetRef ref, Baby baby) asyn
     }
     try {
       final CloudStore cloud = services.interactiveCloud();
-      for (final f in await services.sync.cloudRecordsOfBaby(cloud, baby.seq)) {
-        await cloud.delete(f.id);
-      }
-      for (final id in cloudPhotos) {
+      final recordFiles = await services.sync.cloudRecordsOfBaby(cloud, baby.seq);
+      // 同步過的話,別支手機上傳的照片也一起刪,包含這支手機還沒同步下來的紀錄的照片。
+      // 沒同步過的只刪這支手機上傳的:別支手機可能還在用同一張。
+      final here = {for (final r in rows) CloudNames.record(r.id)};
+      final photoFiles = everSynced
+          ? await services.photos.cloudFileIds([
+              ...photoIds,
+              ...await services.sync.photoIdsIn(cloud, recordFiles.where((f) => !here.contains(f.name))),
+            ], byName: cloud)
+          : cloudPhotos;
+      for (final id in photoFiles) {
         await cloud.delete(id);
+      }
+      for (final f in recordFiles) {
+        await cloud.delete(f.id);
       }
     } catch (e) {
       AppLog.warn('baby.cloud_delete_failed', {'type': e.runtimeType.toString()});
@@ -253,7 +263,7 @@ Future<void> deleteBabyFlow(BuildContext context, WidgetRef ref, Baby baby) asyn
     }
   }
   final removed = await store.deleteBabyLocal(baby.seq);
-  await services.photos.deleteLocalFiles(removed);
+  await services.photos.deleteFromPhone(removed);
   AppLog.info('baby.deleted', {'cloud': hasCloud});
   services.sync.requestSoon();
   if (context.mounted) toast(context, '已刪除「${baby.name}」的紀錄');

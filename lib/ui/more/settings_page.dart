@@ -140,7 +140,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ),
         SwitchListTile(
           title: const Text('照片存到雲端'),
-          subtitle: Text(paused ? '已暫停（未登入）' : '存到你的雲端硬碟「媽媽記副食品/照片」資料夾，上傳成功後才刪掉手機上的照片'),
+          subtitle: Text(paused ? '已暫停（未登入）' : '存到你的雲端硬碟「媽媽記副食品/照片」資料夾。確定上傳成功後，手機上的那一份 7 天沒看就會刪掉，之後要看時再下載'),
           value: settings.syncPhotos,
           onChanged: cloudLocked
               ? null

@@ -84,7 +84,8 @@ Google 的 ID Token 大約一小時就過期，不能當長期憑證。所以登
 
 - 用系統的照片挑選器，不需要讀取全部相簿的權限。
 - 一律重新壓縮成 JPEG：長邊 1280 像素、品質 80，依方向資訊轉正，並移除拍攝地點等附帶資訊（HEIF 也轉成 JPEG）。
-- 開啟「照片存到雲端」時，照片上傳到使用者看得到的「媽媽記副食品/照片」資料夾（`drive.file` 權限：只能存取 App 自己建立的檔案），**上傳成功後才刪掉手機上的那一份**。關掉這個開關時，雲端上的照片保留。
+- 開啟「照片存到雲端」時，照片上傳到使用者看得到的「媽媽記副食品/照片」資料夾（`drive.file` 權限：只能存取 App 自己建立的檔案），**核對雲端那一份（MD5）無誤後，手機上才不再保存正本**。關掉這個開關時，雲端上的照片保留。
+- **暫存最多留 7 天**（`lib/services/housekeeping.dart`）：已經在雲端的照片，手機上只留剛加的、看過的，7 天沒再看就刪；刪之前先問雲端還有沒有，雲端沒有就改成留下來重新上傳，問不到（沒網路、沒登入、登入別的帳號）就先留著。選照片與匯入時系統複製的檔案，用完就刪；中途被關掉留下的，下次開 App 時刪。
 
 ### 判斷規則寫死在 App 裡
 
@@ -370,7 +371,8 @@ Export files (`.mff`) are saved to the "媽媽記副食品" folder in the user's
 
 - The system photo picker is used, so no permission to read the whole gallery is needed.
 - Photos are always recompressed to JPEG: 1280 pixels on the long side, quality 80, rotated upright per the orientation data, with location and other metadata removed (HEIF is converted to JPEG too).
-- With "Save photos to cloud" on, photos are uploaded to the user-visible "媽媽記副食品/照片" folder (`drive.file` scope: access only to files the app itself created), and **the phone's copy is deleted only after a successful upload**. Turning the switch off keeps the photos in the cloud.
+- With "Save photos to cloud" on, photos are uploaded to the user-visible "媽媽記副食品/照片" folder (`drive.file` scope: access only to files the app itself created), and **the phone gives up its own copy only after the cloud's copy is verified (MD5)**. Turning the switch off keeps the photos in the cloud.
+- **Temporary files stay for at most 7 days** (`lib/services/housekeeping.dart`): of the photos that are in the cloud, the phone keeps only those just added or looked at, and deletes them after 7 days without being viewed. Before deleting one it asks the cloud whether its copy is still there: if not, the phone's copy is kept and uploaded again; if there is no answer (offline, signed out, another account), it stays for now. The copies the system makes when picking photos or an import file are deleted right after use, and whatever an interrupted run leaves behind goes the next time the app is opened.
 
 ### The Judgement Rules Are Hard-Coded in the App
 

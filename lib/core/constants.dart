@@ -81,6 +81,15 @@ abstract final class Timing {
   static const logRetention = Duration(days: 7);
   static const logMaxBytes = 2 * 1024 * 1024;
 
+  /// 暫存檔(看過的雲端照片、選照片與匯出匯入留下的檔案)最多留這麼久。
+  static const cacheKeep = Duration(days: 7);
+
+  /// 下載到一半的檔案,這麼久沒動就當作已經中斷。
+  static const partAbandoned = Duration(hours: 1);
+
+  /// 從背景回來時檢查暫存檔,這麼久內不重複。
+  static const housekeepingInterval = Duration(hours: 6);
+
   /// App 異常關閉後的提示,一天最多跳一次。
   static const crashPromptGap = Duration(days: 1);
 }

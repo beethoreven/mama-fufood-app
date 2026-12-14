@@ -9,10 +9,12 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../core/constants.dart';
+import '../core/files.dart';
 import '../core/log.dart';
 import '../core/text.dart';
 import '../data/database.dart';
 import '../data/store.dart';
+import 'cache_leftovers.dart';
 import 'drive_store.dart';
 
 /// 編輯中的照片:已經存在的(只有編號),或剛選的(暫存檔,還沒存進紀錄)。
@@ -32,10 +34,26 @@ class DraftPhoto {
 ///   所有附帶資訊。
 /// - 存在 files/photos/(不在 Android 自動備份的範圍)。
 /// - 「照片存到雲端」開著時上傳到使用者看得到的「媽媽記副食品/照片」資料夾;
-///   上傳並確認成功(核對 MD5)後才刪本機照片;斷網只影響照片讀取。
+///   上傳並確認成功(核對 MD5)後,手機上就不再保存正本。
 /// - 關掉開關只停止上傳新照片,已經在雲端的照片照常顯示。
+///
+/// 雲端已經有的照片,手機上只留暫存(cache/photo_cloud/):剛加的、剛看過的、下載來看的。
+/// 檔案時間就是「最後一次看的時間」,[Timing.cacheKeep] 沒再看就刪。
+///
+/// ★ 刪掉之前一律先問雲端現在還有沒有、內容一不一樣,不能相信資料表以前記的:使用者可能在自己的
+///   雲端硬碟刪了它,手機上這一份就是最後一份。問不到(沒網路、沒登入、登入別的帳號)就先留著。
 class PhotoService {
-  PhotoService(this.store, {required this.cloud, required this.cloudEnabled, this.loadTimeout = PhotoSpec.loadTimeout});
+  PhotoService(
+    this.store, {
+    required this.cloud,
+    required this.cloudEnabled,
+    this.recordsSynced = _no,
+    this.rightAccount = _yes,
+    this.loadTimeout = PhotoSpec.loadTimeout,
+  });
+
+  static Future<bool> _no() async => false;
+  static Future<bool> _yes() async => true;
 
   final Store store;
 
@@ -45,6 +63,14 @@ class PhotoService {
   /// 需要時才建立(要登入、要有雲端硬碟權限)。
   final CloudStore? Function() cloud;
   final Future<bool> Function() cloudEnabled;
+
+  /// 「紀錄與雲端同步」有沒有開。開著時,在這支手機刪掉的照片,別支手機上傳的那一份也要刪;
+  /// 沒開時每支手機各管各的,不能刪別支手機還在用的。
+  final Future<bool> Function() recordsSynced;
+
+  /// 登入的是不是存放這些照片的帳號。用別的帳號問,雲端對每個檔案都會回「找不到」,
+  /// 不能當成已經被刪掉。
+  final Future<bool> Function() rightAccount;
 
   static const folderPath = ['媽媽記副食品', '照片'];
 
@@ -59,13 +85,27 @@ class PhotoService {
 
   Future<File> _localFile(String id) async => File(p.join((await _dir('photos')).path, '$id.jpg'));
 
+  Future<File> _cachedFile(String id) async => File(p.join((await _dir('photo_cloud', cache: true)).path, '$id.jpg'));
+
+  static const _leftovers = CacheLeftovers();
+
   /// 從相簿選照片(系統的照片挑選器,不要求讀取整個相簿的權限),壓縮成暫存檔。
   Future<List<DraftPhoto>> pick(int max) async {
     if (max <= 0) return const [];
     final picked = await ImagePicker().pickMultiImage(limit: max >= 2 ? max : null, requestFullMetadata: false);
     final out = <DraftPhoto>[];
-    for (final x in picked.take(max)) {
-      out.add(await _compress(x.path));
+    try {
+      for (final x in picked.take(max)) {
+        out.add(await _compress(x.path));
+      }
+    } catch (_) {
+      await discardDraft(out);
+      rethrow;
+    } finally {
+      // 挑選器複製出來的原檔(含所有附帶資訊):壓縮完就不需要了,沒用到的也一起刪。
+      for (final x in picked) {
+        await _leftovers.removePicked(x.path);
+      }
     }
     AppLog.info('photo.picked', {'n': out.length});
     return out;
@@ -73,7 +113,7 @@ class PhotoService {
 
   Future<DraftPhoto> _compress(String source) async {
     final id = newId();
-    final target = p.join((await _dir('photo_draft', cache: true)).path, '$id.jpg');
+    final target = p.join((await _dir(CacheLeftovers.draftFolder, cache: true)).path, '$id.jpg');
     // 長邊縮到 1280:外掛的縮放規則是「短邊比例與長邊比例取小的」,所以長邊那一側給 1280、
     // 另一側給 1,縮放就由長邊決定。寬高要用沒有轉正之前的(外掛先縮放、後轉正)。
     final buffer = await ui.ImmutableBuffer.fromFilePath(source);
@@ -97,7 +137,10 @@ class PhotoService {
       keepExif: false,
       format: CompressFormat.jpeg,
     );
-    if (result == null) throw StateError('照片壓縮失敗');
+    if (result == null) {
+      await deleteIfThere(File(target));
+      throw StateError('照片壓縮失敗');
+    }
     return DraftPhoto.fresh(id, File(result.path));
   }
 
@@ -108,6 +151,7 @@ class PhotoService {
     for (final ph in photos.where((x) => x.isNew)) {
       final dest = await _localFile(ph.id);
       await ph.file!.copy(dest.path);
+      await _markSeen(dest);
       await _db.into(_db.photos).insertOnConflictUpdate(
           PhotosCompanion.insert(id: ph.id, recordId: recordId, createdAt: now, hasLocal: const Value(true)));
     }
@@ -125,7 +169,7 @@ class PhotoService {
 
   Future<void> discardDraft(List<DraftPhoto> photos) async {
     for (final ph in photos.where((x) => x.isNew)) {
-      if (await ph.file!.exists()) await ph.file!.delete();
+      await deleteIfThere(ph.file!);
     }
   }
 
@@ -135,22 +179,38 @@ class PhotoService {
     }
   }
 
-  /// 刪一張照片:本機檔案馬上刪;雲端有一份的話標記「待刪」,登入時補刪。
+  /// 刪一張照片:手機上的馬上刪;雲端有一份的話標記「待刪」,登入時補刪。
   Future<void> remove(String id) async {
-    final local = await _localFile(id);
-    if (await local.exists()) await local.delete();
-    final cached = File(p.join((await _dir('photo_cloud', cache: true)).path, '$id.jpg'));
-    if (await cached.exists()) await cached.delete();
-    final row = await (_db.select(_db.photos)..where((x) => x.id.equals(id))).getSingleOrNull();
-    if (row == null) return;
-    if (row.cloudFileId != null) {
-      await (_db.update(_db.photos)..where((x) => x.id.equals(id)))
-          .write(const PhotosCompanion(deleteFromCloud: Value(true), hasLocal: Value(false)));
+    await deleteFromPhone([id]);
+    final row = await _row(id);
+    if (row?.cloudFileId != null || await recordsSynced()) {
+      // 沒有雲端編號的:可能是別支手機上傳的,之後用檔名找來刪(processCloud)。
+      await _db.into(_db.photos).insertOnConflictUpdate(PhotosCompanion.insert(
+          id: id,
+          recordId: row?.recordId ?? '',
+          createdAt: row?.createdAt ?? DateTime.now().toUtc().millisecondsSinceEpoch,
+          hasLocal: const Value(false),
+          deleteFromCloud: const Value(true)));
       _kick();
-    } else {
-      await (_db.delete(_db.photos)..where((x) => x.id.equals(id))).go();
+    } else if (row != null) {
+      await _deleteRow(id);
     }
   }
+
+  /// 手機上的照片檔:正本與暫存都刪。
+  Future<void> deleteFromPhone(List<String> photoIds) async {
+    for (final id in photoIds) {
+      await deleteIfThere(await _localFile(id));
+      await deleteIfThere(await _cachedFile(id));
+    }
+  }
+
+  Future<PhotoRow?> _row(String id) => (_db.select(_db.photos)..where((x) => x.id.equals(id))).getSingleOrNull();
+
+  Future<void> _deleteRow(String id) => (_db.delete(_db.photos)..where((x) => x.id.equals(id))).go();
+
+  Future<int> _setRow(String id, PhotosCompanion values) =>
+      (_db.update(_db.photos)..where((x) => x.id.equals(id))).write(values);
 
   final Map<String, Future<File?>> _resolving = {};
 
@@ -171,107 +231,419 @@ class PhotoService {
           }));
 
   Future<File?> _resolve(String id) async {
-    final local = await _localFile(id);
-    if (await local.exists()) return local;
-    final cached = File(p.join((await _dir('photo_cloud', cache: true)).path, '$id.jpg'));
-    if (await cached.exists()) return cached;
+    final here = await _onPhone(id);
+    if (here != null) {
+      await _markSeen(here);
+      return here;
+    }
     final store = cloud();
     if (store == null) return null;
+    File? part;
     try {
-      final row = await (_db.select(_db.photos)..where((x) => x.id.equals(id))).getSingleOrNull();
-      var fileId = row?.cloudFileId;
-      if (fileId == null) {
-        // 另一支手機上傳的照片:用檔名在照片資料夾裡找。
-        final folder = await store.folder(folderPath);
-        fileId = (await store.findByName(folder, '$id.jpg'))?.id;
-      }
-      if (fileId == null) return null;
-      final tmp = File('${cached.path}.part');
-      await store.downloadToFile(fileId, tmp);
-      await tmp.rename(cached.path);
-      return cached;
+      part = await _download(store, id);
+      if (part == null) return null;
+      // 下載的時候紀錄或照片被刪了:不要讓它又出現。
+      if (!(await this.store.photosInUse()).containsKey(id)) return null;
+      return await part.rename((await _cachedFile(id)).path);
     } catch (e) {
       AppLog.warn('photo.resolve_failed', {'type': e.runtimeType.toString()});
       return null;
+    } finally {
+      if (part != null) await deleteIfThere(part); // 改名之後就不在了
     }
   }
 
-  bool _running = false;
+  /// 手機上有的那一份:正本或暫存。
+  Future<File?> _onPhone(String id) async {
+    for (final f in [await _localFile(id), await _cachedFile(id)]) {
+      if (await f.exists()) return f;
+    }
+    return null;
+  }
+
+  /// 從雲端下載成暫存資料夾裡的 .part,由呼叫端改名或刪掉;雲端找不到回 null。
+  /// 每次下載用不同的檔名:等太久放棄之後,前一個下載可能還在寫。
+  Future<File?> _download(CloudStore store, String id) async {
+    final part = File('${(await _cachedFile(id)).path}.${newId()}.part');
+    try {
+      final known = (await _row(id))?.cloudFileId;
+      if (known != null) {
+        try {
+          await store.downloadToFile(known, part);
+          return part;
+        } on CloudError catch (e) {
+          if (e.kind != 'not_found') rethrow;
+        }
+      }
+      // 另一支手機上傳的照片:用檔名找。
+      final named = await store.findByName('$id.jpg');
+      if (named == null) return null;
+      await store.downloadToFile(named.id, part);
+      return part;
+    } catch (_) {
+      await deleteIfThere(part);
+      rethrow;
+    }
+  }
+
+  /// 記下「剛剛看過」(檔案時間)。
+  Future<void> _markSeen(File f) async {
+    try {
+      await f.setLastModified(DateTime.now());
+    } on FileSystemException {
+      // 剛好被清掉了。
+    }
+  }
+
+  Future<void>? _running;
+  bool _again = false;
 
   void _kick() {
     processCloud();
   }
 
-  /// 上傳待上傳的照片、刪掉待刪的雲端照片。失敗就留到下次,絕不先刪本機。
-  Future<void> processCloud() async {
-    if (_running) return;
-    _running = true;
+  /// 刪掉待刪的雲端照片、清掉到期的暫存、上傳待上傳的照片。失敗就留到下次,絕不先刪本機。
+  ///
+  /// 正在跑的時候又呼叫(剛存了新照片、剛刪了一張):跑完接著再跑一輪,不用等到下次開 App。
+  Future<void> processCloud() {
+    if (_running != null) _again = true;
+    return _running ??= () async {
+      do {
+        _again = false;
+        await _cloudRound();
+      } while (_again);
+    }()
+        .whenComplete(() {
+      _running = null;
+    });
+  }
+
+  Future<void> _cloudRound() async {
     try {
-      final store = cloud();
-      if (store == null) return;
-      final pendingDeletes = await (_db.select(_db.photos)..where((x) => x.deleteFromCloud.equals(true))).get();
-      for (final row in pendingDeletes) {
-        await store.delete(row.cloudFileId!);
-        await (_db.delete(_db.photos)..where((x) => x.id.equals(row.id))).go();
-        AppLog.info('photo.cloud_deleted');
-      }
+      final c = cloud();
+      if (c == null || !await rightAccount()) return;
+      await _registerLocalFiles();
+      await _deletePending(c);
+      await _endCached(c);
       if (!await cloudEnabled()) return;
-      final pendingUploads = await (_db.select(_db.photos)
-            ..where((x) => x.hasLocal.equals(true) & x.cloudFileId.isNull() & x.deleteFromCloud.equals(false)))
-          .get();
-      if (pendingUploads.isEmpty) return;
-      final folder = await store.folder(folderPath);
-      for (final row in pendingUploads) {
-        final file = await _localFile(row.id);
-        if (!await file.exists()) continue;
-        final bytes = await file.readAsBytes();
-        final md5 = crypto.md5.convert(bytes).toString();
-        final uploaded = await store.upload(folder, '${row.id}.jpg', Stream.value(bytes), bytes.length, 'image/jpeg');
-        if (uploaded.md5 != null && uploaded.md5 != md5) {
-          // 雲端那份和手機上的不一樣:刪掉重傳,手機上的保留。
-          AppLog.warn('photo.md5_mismatch');
-          await store.delete(uploaded.id);
-          continue;
-        }
-        await (_db.update(_db.photos)..where((x) => x.id.equals(row.id)))
-            .write(PhotosCompanion(cloudFileId: Value(uploaded.id), cloudMd5: Value(md5)));
-        // 確認成功後才刪本機照片。
-        await file.delete();
-        await (_db.update(_db.photos)..where((x) => x.id.equals(row.id))).write(const PhotosCompanion(hasLocal: Value(false)));
-        AppLog.info('photo.uploaded');
-      }
+      await _freeUploaded(c);
+      await _uploadPending(c);
     } catch (e) {
       AppLog.warn('photo.cloud_failed', {'type': e.runtimeType.toString()});
-    } finally {
-      _running = false;
     }
   }
 
-  /// 匯出用:照片的位元組(本機或雲端);拿不到回 null。
+  /// 一個檔案被拒絕不擋其他檔案;沒網路、雲端空間不足就整批停下來。
+  Future<void> _each<T>(List<T> items, Future<void> Function(T item) action) async {
+    for (final item in items) {
+      try {
+        await action(item);
+      } on CloudError catch (e) {
+        if (e.kind == 'network' || e.isStorageFull) rethrow;
+        AppLog.warn('photo.one_failed', {'kind': e.kind});
+      } on FileSystemException catch (e) {
+        AppLog.warn('photo.one_failed', {'kind': e.runtimeType.toString()});
+      }
+    }
+  }
+
+  /// 資料表和資料夾對齊:正本在手機上、資料表卻沒記到的(例如寫到一半被關掉),補記下來,
+  /// 不然它永遠不會上傳、也不會被清掉。
+  Future<void> _registerLocalFiles() async {
+    final files = await _filesIn('photos');
+    final rows = {for (final r in await _db.select(_db.photos).get()) r.id: r};
+    final used = await store.photosInUse();
+    for (final (id, file, _) in files) {
+      final recordId = used[id];
+      if (id == null || recordId == null || rows[id]?.hasLocal == true || !await file.exists()) continue;
+      await _db.into(_db.photos).insertOnConflictUpdate(PhotosCompanion.insert(
+          id: id,
+          recordId: recordId,
+          createdAt: rows[id]?.createdAt ?? DateTime.now().toUtc().millisecondsSinceEpoch,
+          hasLocal: const Value(true)));
+    }
+  }
+
+  Future<void> _deletePending(CloudStore c) async {
+    final rows = await (_db.select(_db.photos)..where((x) => x.deleteFromCloud.equals(true))).get();
+    await _each(rows, (row) async {
+      // 標記之後又有紀錄用到它(例如同步時選了保留雲端那一份):不能刪。
+      if ((await store.photosInUse()).containsKey(row.id)) {
+        await _setRow(row.id, const PhotosCompanion(deleteFromCloud: Value(false)));
+        return;
+      }
+      final fileId = row.cloudFileId ?? (await c.findByName('${row.id}.jpg'))?.id;
+      if (fileId != null) await c.delete(fileId);
+      await _deleteRow(row.id);
+      AppLog.info('photo.cloud_deleted');
+    });
+  }
+
+  /// 雲端現在的那一份:資料表記的那個,不在了(或在垃圾桶)就用檔名找。沒有回 null。
+  Future<CloudFile?> _cloudCopy(CloudStore c, String id) async {
+    final known = (await _row(id))?.cloudFileId;
+    if (known != null) {
+      final copy = await c.metadata(known);
+      if (copy != null && !copy.trashed) return copy;
+    }
+    return c.findByName('$id.jpg');
+  }
+
+  /// 很久沒看的暫存:雲端還有才刪。雲端沒有的話,這就是最後一份,改回手機的正本,
+  /// 「照片存到雲端」開著時會再上傳。
+  Future<void> _endCached(CloudStore c) async {
+    final due = [for (final (id, f, _) in await _filesIn('photo_cloud', cache: true)) if (id != null && await _isDue(f)) (id, f)];
+    if (due.isEmpty) return;
+    final used = await store.photosInUse();
+    await _each(due, (item) async {
+      final (id, f) = item;
+      final recordId = used[id];
+      final needed = recordId != null && await _cloudCopy(c, id) == null;
+      // 問雲端要花時間,這段時間可能又有人打開它。
+      if (!await _isDue(f)) return;
+      if (!needed) return deleteIfThere(f);
+      AppLog.warn('photo.gone_from_cloud');
+      await _db.into(_db.photos).insertOnConflictUpdate(PhotosCompanion.insert(
+          id: id,
+          recordId: recordId,
+          createdAt: DateTime.now().toUtc().millisecondsSinceEpoch,
+          hasLocal: const Value(true),
+          cloudFileId: const Value(null),
+          cloudMd5: const Value(null)));
+      await f.rename((await _localFile(id)).path);
+    });
+  }
+
+  /// 資料表說已經在雲端、手機上卻還有正本的(匯入時寫回來的、上次沒刪成的):再確認一次,確認了就不留正本。
+  Future<void> _freeUploaded(CloudStore c) async {
+    final rows = await (_db.select(_db.photos)
+          ..where((x) => x.hasLocal.equals(true) & x.cloudFileId.isNotNull() & x.deleteFromCloud.equals(false)))
+        .get();
+    await _each(rows, (row) async {
+      if (!await (await _localFile(row.id)).exists()) {
+        await _setRow(row.id, const PhotosCompanion(hasLocal: Value(false)));
+        return;
+      }
+      final copy = await _cloudCopy(c, row.id);
+      if (copy == null) {
+        // 使用者在雲端硬碟刪掉了:手機上的是最後一份,當成新照片再上傳。
+        AppLog.warn('photo.gone_from_cloud');
+        await _setRow(row.id, const PhotosCompanion(cloudFileId: Value(null), cloudMd5: Value(null)));
+        return;
+      }
+      await _freeLocal(row.id, copy.md5);
+    });
+  }
+
+  Future<void> _uploadPending(CloudStore c) async {
+    final used = await store.photosInUse();
+    final rows = [
+      for (final r in await (_db.select(_db.photos)
+            ..where((x) => x.hasLocal.equals(true) & x.cloudFileId.isNull() & x.deleteFromCloud.equals(false)))
+          .get())
+        if (used.containsKey(r.id)) r,
+    ];
+    if (rows.isEmpty) return;
+    final folder = await c.folder(folderPath);
+    final synced = await recordsSynced();
+    await _each(rows, (row) async {
+      final file = await _localFile(row.id);
+      if (!await file.exists()) return;
+      final bytes = await file.readAsBytes();
+      final md5 = crypto.md5.convert(bytes).toString();
+      if (synced) {
+        // 雲端可能已經有了(別支手機上傳的,或這支手機上次傳成功卻沒收到回覆):不要再傳一份。
+        final there = await c.findByName('${row.id}.jpg');
+        if (there != null && there.md5 == md5) {
+          // 那一份不算這支手機的,所以不留資料列:關掉紀錄同步之後,這支手機不能刪掉別人還在用的。
+          await _freeLocal(row.id, there.md5);
+          if (!await file.exists()) await _deleteRow(row.id);
+          return;
+        }
+      }
+      final uploaded = await c.upload(folder, '${row.id}.jpg', Stream.value(bytes), bytes.length, 'image/jpeg');
+      if (uploaded.md5 != null && uploaded.md5 != md5) {
+        // 雲端那份和手機上的不一樣:刪掉重傳,手機上的保留。
+        AppLog.warn('photo.md5_mismatch');
+        await c.delete(uploaded.id);
+        return;
+      }
+      final kept = await (_db.update(_db.photos)..where((x) => x.id.equals(row.id) & x.deleteFromCloud.equals(false)))
+          .write(PhotosCompanion(cloudFileId: Value(uploaded.id), cloudMd5: Value(md5)));
+      if (kept == 0) {
+        // 上傳的時候照片被刪了:剛傳上去的也刪掉。
+        await c.delete(uploaded.id);
+        return;
+      }
+      AppLog.info('photo.uploaded');
+      await _freeLocal(row.id, uploaded.md5);
+    });
+  }
+
+  /// 雲端確定有了,手機上不再保存正本:剛加的、剛看過的轉成暫存(搬過去,不多佔空間),
+  /// 很久沒看的(匯入的)直接刪。[cloudMd5] 是雲端剛剛回報的;沒有回報就等於沒有核對過,不刪。
+  Future<void> _freeLocal(String id, String? cloudMd5) async {
+    final own = await _localFile(id);
+    if (!await own.exists()) return;
+    if (cloudMd5 == null || crypto.md5.convert(await own.readAsBytes()).toString() != cloudMd5) {
+      AppLog.warn('photo.kept_unchecked', {'has_md5': cloudMd5 != null});
+      return;
+    }
+    if (DateTime.now().difference(await own.lastModified()) <= Timing.cacheKeep) {
+      try {
+        await own.rename((await _cachedFile(id)).path);
+      } on FileSystemException {
+        // 搬不過去就直接刪,之後要看再下載。
+      }
+    }
+    await deleteIfThere(own);
+    await _setRow(id, const PhotosCompanion(hasLocal: Value(false)));
+  }
+
+  /// 清掉沒有紀錄在用的照片檔(紀錄在別支手機被刪、存到一半被關掉等),以及下載到一半的檔案。
+  /// 紀錄還在用的暫存不在這裡刪,見 [_endCached]。
+  ///
+  /// [onlyOld]:不是剛開 App 時用。可能正在編輯或匯入,所以只刪超過期限沒看的。
+  ///
+  /// ★ 看紀錄的內容,不看 photos 資料表:別支手機上傳的照片,這支手機的資料表裡沒有。
+  /// ★ 檔案清單和檔案時間一定要先讀,再問哪些還在用:反過來的話,剛存好的照片會被當成沒人用。
+  Future<void> cleanup({bool onlyOld = false}) async {
+    try {
+      final own = await _filesIn('photos');
+      final cached = await _filesIn('photo_cloud', cache: true);
+      final used = await store.photosInUse();
+      final now = DateTime.now();
+      var removed = 0;
+      for (final (id, file, modified) in [...own, ...cached]) {
+        final isOwn = p.basename(p.dirname(file.path)) == 'photos';
+        final Duration keep;
+        if (id == null) {
+          keep = Timing.partAbandoned;
+        } else if (used.containsKey(id)) {
+          continue;
+        } else if (onlyOld) {
+          keep = Timing.cacheKeep;
+        } else {
+          keep = isOwn ? const Duration(minutes: 1) : Duration.zero;
+        }
+        if (now.difference(modified).abs() < keep) continue;
+        await deleteIfThere(file);
+        removed++;
+        if (id != null && isOwn) {
+          await (_db.delete(_db.photos)
+                ..where((x) => x.id.equals(id) & x.cloudFileId.isNull() & x.deleteFromCloud.equals(false)))
+              .go();
+          await _setRow(id, const PhotosCompanion(hasLocal: Value(false)));
+        }
+      }
+      if (removed > 0) AppLog.info('photo.cleaned', {'n': removed});
+    } catch (e) {
+      AppLog.warn('photo.cleanup_failed', {'type': e.runtimeType.toString()});
+    }
+  }
+
+  /// 資料夾裡的檔案:照片編號(下載或寫入到一半的是 null)、檔案、檔案時間。
+  Future<List<(String?, File, DateTime)>> _filesIn(String name, {bool cache = false}) async {
+    final out = <(String?, File, DateTime)>[];
+    await for (final e in (await _dir(name, cache: cache)).list(followLinks: false)) {
+      if (e is! File) continue;
+      try {
+        out.add((e.path.endsWith('.jpg') ? p.basenameWithoutExtension(e.path) : null, e, await e.lastModified()));
+      } on FileSystemException {
+        // 剛好被刪掉或改名了。
+      }
+    }
+    return out;
+  }
+
+  /// 暫存超過期限沒有人看。手機時間曾經被調快過的,從現在重新算。
+  Future<bool> _isDue(File f) async {
+    try {
+      final unseen = DateTime.now().difference(await f.lastModified());
+      if (unseen < const Duration(minutes: -1)) await _markSeen(f);
+      return unseen > Timing.cacheKeep;
+    } on FileSystemException {
+      return false;
+    }
+  }
+
+  /// 匯出與複製用:照片的位元組;拿不到回 null。不算「看過」,為這件事下載的也不留在手機上。
   Future<List<int>?> bytesOf(String id) async {
-    final f = await resolve(id);
-    return f == null ? null : await f.readAsBytes();
-  }
-
-  /// 匯入用:把照片寫進 photos/ 並登記(視為剛新增,照片雲端開著時會再上傳)。
-  Future<void> importPhoto(String id, String recordId, List<int> bytes) async {
-    final f = await _localFile(id);
-    await f.writeAsBytes(bytes, flush: true);
-    await _db.into(_db.photos).insertOnConflictUpdate(PhotosCompanion.insert(
-        id: id, recordId: recordId, createdAt: DateTime.now().toUtc().millisecondsSinceEpoch, hasLocal: const Value(true)));
-  }
-
-  /// 刪除寶寶時:這些照片在雲端的檔案(有的話)。
-  Future<List<String>> cloudFileIds(List<String> photoIds) async {
-    final rows = await (_db.select(_db.photos)..where((x) => x.id.isIn(photoIds))).get();
-    return [for (final r in rows) if (r.cloudFileId != null) r.cloudFileId!];
-  }
-
-  /// 刪除寶寶時:本機的照片檔一起刪(資料庫那邊由 Store.deleteBabyLocal 處理)。
-  Future<void> deleteLocalFiles(List<String> photoIds) async {
-    for (final id in photoIds) {
-      final f = await _localFile(id);
-      if (await f.exists()) await f.delete();
+    // 兩次:剛要讀的時候,正本可能剛好被搬到暫存。
+    for (var i = 0; i < 2; i++) {
+      try {
+        final here = await _onPhone(id);
+        if (here != null) return await here.readAsBytes();
+      } on FileSystemException {
+        continue;
+      }
     }
+    final c = cloud();
+    if (c == null) return null;
+    Future<List<int>?> fetch() async {
+      final part = await _download(c, id);
+      if (part == null) return null;
+      try {
+        return await part.readAsBytes();
+      } finally {
+        await deleteIfThere(part);
+      }
+    }
+
+    try {
+      return await fetch().timeout(loadTimeout);
+    } catch (e) {
+      AppLog.warn('photo.bytes_failed', {'type': e.runtimeType.toString()});
+      return null;
+    }
+  }
+
+  /// 匯入與複製用:把照片寫進 photos/ 並登記(照片雲端開著時會上傳)。
+  Future<void> importPhoto(String id, String recordId, List<int> bytes) async {
+    await writeImported(id, bytes);
+    await registerImported(id, recordId);
+    await markUnseen([id]);
+  }
+
+  /// 匯入的第一步:只寫檔案。寫完才改成正式的檔名,中途被關掉不會留下半張照片。
+  Future<void> writeImported(String id, List<int> bytes) async {
+    final f = await _localFile(id);
+    final part = File('${f.path}.part');
+    await part.writeAsBytes(bytes, flush: true);
+    await part.rename(f.path);
+    await deleteIfThere(await _cachedFile(id));
+  }
+
+  /// 匯入的第二步(和紀錄在同一個交易裡):登記。雲端已經有的保留雲端編號。
+  ///
+  /// ★ 一定要清掉「待刪雲端」的標記:取代時,舊紀錄和匯入檔常常是同一張照片,標記留著的話,
+  ///   雲端那一份會被刪掉。
+  Future<void> registerImported(String id, String recordId) =>
+      _db.into(_db.photos).insertOnConflictUpdate(PhotosCompanion.insert(
+          id: id,
+          recordId: recordId,
+          createdAt: DateTime.now().toUtc().millisecondsSinceEpoch,
+          hasLocal: const Value(true),
+          deleteFromCloud: const Value(false)));
+
+  /// 一次進來很多、沒有人看過的照片:存到雲端之後直接刪,不用再留 7 天。
+  Future<void> markUnseen(Iterable<String> ids) async {
+    for (final id in ids) {
+      try {
+        await (await _localFile(id)).setLastModified(DateTime(2000));
+      } on FileSystemException {
+        // 不在了,或改不了時間:頂多多留幾天。
+      }
+    }
+  }
+
+  /// 刪除寶寶時:這些照片在雲端的檔案。[byName]:連別支手機上傳的也找出來(用檔名)。
+  Future<Set<String>> cloudFileIds(List<String> photoIds, {CloudStore? byName}) async {
+    final ids = photoIds.toSet();
+    return {
+      for (final r in await _db.select(_db.photos).get()) if (ids.contains(r.id) && r.cloudFileId != null) r.cloudFileId!,
+      if (byName != null)
+        for (final f in await byName.listPhotos()) if (ids.contains(p.basenameWithoutExtension(f.name))) f.id,
+    };
   }
 }

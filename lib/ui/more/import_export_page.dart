@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/log.dart';
 import '../../data/store.dart';
+import '../../services/cache_leftovers.dart';
 import '../../services/export_service.dart';
 import '../../services/import_service.dart';
 import '../../state/providers.dart';
@@ -121,11 +122,13 @@ Future<void> importFlow(BuildContext context, WidgetRef ref, void Function(Strin
 
   // 系統檔案選擇器改用一般檔案類型挑選,再由 App 檢查檔頭。
   final picked = await FilePicker.pickFiles(type: FileType.any);
-  final path = picked.isEmpty ? null : picked.single.path;
-  if (path == null || !context.mounted) return;
-  final file = File(path);
+  if (picked.isEmpty) return;
+  final paths = [for (final f in picked) ?f.path];
   ImportPlan? plan;
   try {
+    if (!context.mounted || paths.isEmpty) return;
+    if (picked.length > 1) throw const ImportProblem('一次只能匯入一個檔案，請只選一個匯出檔。');
+    final file = File(paths.single);
     setStep('檢查檔案');
     await services.importer.checkFile(file);
     if (!context.mounted) return;
@@ -177,6 +180,10 @@ Future<void> importFlow(BuildContext context, WidgetRef ref, void Function(Strin
     }
   } finally {
     if (plan != null) await services.importer.cleanup(plan);
+    // 選擇器複製到暫存資料夾的那一份,用完就刪(使用者自己的檔案不會動到)。
+    for (final path in paths) {
+      await const CacheLeftovers().removePicked(path);
+    }
     setStep(null);
   }
 }

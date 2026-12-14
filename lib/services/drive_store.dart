@@ -11,12 +11,15 @@ import 'auth_service.dart';
 
 /// 雲端檔案的基本資料。
 class CloudFile {
-  const CloudFile({required this.id, required this.name, this.size, this.md5, this.props = const {}});
+  const CloudFile({required this.id, required this.name, this.size, this.md5, this.trashed = false, this.props = const {}});
 
   final String id;
   final String name;
   final int? size;
   final String? md5;
+
+  /// 使用者把它丟進垃圾桶了(還查得到,但過一陣子會被 Google 刪掉)。
+  final bool trashed;
 
   /// 檔案的 appProperties(同步用:不必下載內容就知道紀錄的版本)。
   final Map<String, String> props;
@@ -57,10 +60,15 @@ abstract class CloudStore {
   /// 下載到檔案(邊收邊寫,匯出檔可能有幾百 MB,不能整份放進記憶體)。
   Future<void> downloadToFile(String fileId, File target);
 
+  /// 這個檔案現在的資料;雲端沒有了就回 null。在垃圾桶裡的也查得到(見 [CloudFile.trashed])。
   Future<CloudFile?> metadata(String fileId);
 
-  /// 在使用者看得到的資料夾裡用檔名找檔案(另一支手機上傳的照片)。
-  Future<CloudFile?> findByName(String folderId, String name);
+  /// 用檔名找檔案(例如另一支手機上傳的照片),不含垃圾桶裡的。不管在哪個資料夾:使用者可能把它搬走;
+  /// App 只看得到自己建立的檔案,檔名又是隨機編號,不會找錯。
+  Future<CloudFile?> findByName(String name);
+
+  /// App 在使用者雲端硬碟裡的所有照片,不含垃圾桶裡的(刪除寶寶時用)。
+  Future<List<CloudFile>> listPhotos();
 
   Future<void> delete(String fileId);
 }
@@ -73,7 +81,7 @@ class GoogleDriveStore implements CloudStore {
   /// true:使用者按了按鈕,沒有權限時可以跳出授權畫面。
   final bool interactive;
 
-  static const _fields = 'id,name,size,md5Checksum,appProperties';
+  static const _fields = 'id,name,size,md5Checksum,trashed,appProperties';
   final Map<String, String> _folderCache = {};
 
   /// 一般操作(列表、讀寫小檔)的時間上限;上傳、下載大檔另外給長一點
@@ -111,6 +119,8 @@ class GoogleDriveStore implements CloudStore {
       throw CloudError('other', '雲端硬碟回應錯誤（${e.status}）');
     } on CloudError {
       rethrow;
+    } on FileSystemException {
+      rethrow; // 手機這邊的檔案讀不到或寫不進去(例如空間不足),不是網路的問題
     } on NotSignedIn {
       rethrow;
     } on DriveNotAuthorized {
@@ -128,6 +138,7 @@ class GoogleDriveStore implements CloudStore {
         name: f.name ?? '',
         size: f.size == null ? null : int.tryParse(f.size!),
         md5: f.md5Checksum,
+        trashed: f.trashed ?? false,
         props: {
           for (final e in (f.appProperties ?? const <String, String?>{}).entries)
             if (e.value != null) e.key: e.value!,
@@ -238,15 +249,34 @@ class GoogleDriveStore implements CloudStore {
   }
 
   @override
-  Future<CloudFile?> findByName(String folderId, String name) => _call((api) async {
+  Future<CloudFile?> findByName(String name) => _call((api) async {
         final escaped = name.replaceAll("'", "\\'");
         final found = await api.files.list(
-          q: "name = '$escaped' and '$folderId' in parents and trashed = false",
+          q: "name = '$escaped' and trashed = false",
           $fields: 'files($_fields)',
           pageSize: 5,
         );
-        final files = found.files ?? const <drive.File>[];
-        return files.isEmpty ? null : _file(files.first);
+        for (final f in found.files ?? const <drive.File>[]) {
+          if (f.trashed != true) return _file(f);
+        }
+        return null;
+      });
+
+  @override
+  Future<List<CloudFile>> listPhotos() => _call((api) async {
+        final out = <CloudFile>[];
+        String? page;
+        do {
+          final list = await api.files.list(
+            q: "mimeType = 'image/jpeg' and trashed = false",
+            pageSize: 1000,
+            pageToken: page,
+            $fields: 'nextPageToken,files($_fields)',
+          );
+          out.addAll([for (final f in list.files ?? const <drive.File>[]) _file(f)]);
+          page = list.nextPageToken;
+        } while (page != null);
+        return out;
       });
 
   @override

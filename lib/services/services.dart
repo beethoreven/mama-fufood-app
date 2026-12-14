@@ -11,6 +11,7 @@ import 'diagnostics.dart';
 import 'drive_store.dart';
 import 'export_service.dart';
 import 'feedback_service.dart';
+import 'housekeeping.dart';
 import 'import_service.dart';
 import 'photo_service.dart';
 import 'sync_engine.dart';
@@ -36,6 +37,7 @@ class Services {
   late final ExportService exporter;
   late final ImportService importer;
   late final FeedbackService feedback;
+  late final Housekeeping housekeeping;
 
   String get appVersion => package.version;
 
@@ -73,7 +75,13 @@ class Services {
       store,
       cloud: () => auth.signedIn ? GoogleDriveStore(auth, interactive: false) : null,
       cloudEnabled: () async => await store.getSetting(Keys.syncPhotos) == '1',
+      recordsSynced: () async => await store.getSetting(Keys.syncRecords) == '1',
+      rightAccount: () async {
+        final account = await store.getSetting(SyncKeys.account);
+        return account == null || account == auth.user?.sub;
+      },
     );
+    housekeeping = Housekeeping(photos: photos, diagnostics: diagnostics);
     sync = SyncEngine(
       store: store,
       cloud: () => auth.signedIn ? GoogleDriveStore(auth, interactive: false) : null,

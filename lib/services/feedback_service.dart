@@ -199,7 +199,8 @@ class FeedbackService {
     var logs = await AppLog.recent();
     final logcat = AppLog.redact(await PlatformInfo.logcat(FeedbackSpec.logcatLines));
     final exits = await PlatformInfo.exitReasons();
-    final crashFile = File(p.join(diagnostics.noBackupDir, 'last_native_crash.txt'));
+    await diagnostics.pruneCrashText();
+    final crashFile = diagnostics.crashText;
     final nativeCrash = await crashFile.exists() ? AppLog.redact(await crashFile.readAsString()) : null;
     while (true) {
       final bytes = gzip.encode(utf8.encode(jsonEncode({

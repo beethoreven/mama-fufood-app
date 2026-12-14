@@ -585,6 +585,19 @@ class SyncEngine extends ChangeNotifier {
     return [for (final f in files) if (f.props['b'] == '$seq') f];
   }
 
+  /// 這些紀錄檔裡的照片編號(刪除寶寶時,用來找出這支手機還沒同步下來的紀錄的照片)。
+  Future<Set<String>> photoIdsIn(CloudStore c, Iterable<CloudFile> recordFiles) async {
+    final out = <String>{};
+    for (final f in recordFiles) {
+      try {
+        out.addAll((await _download(c, _RemoteRecord(f)))?.photoIds ?? const []);
+      } on FormatException {
+        AppLog.warn('sync.record_unreadable');
+      }
+    }
+    return out;
+  }
+
   @override
   void dispose() {
     _retry?.cancel();
