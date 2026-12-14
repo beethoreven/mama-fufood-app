@@ -33,6 +33,9 @@ abstract final class Keys {
   static const theme = 'theme'; // dark | light | system(預設深色)
   static const syncRecords = 'sync_records';
   static const syncPhotos = 'sync_photos';
+  static const photosSwitchingOff = 'photos_switching_off'; // 正在關掉照片開關(最後一次有進展的時間)
+  static const photosComparedDay = 'photos_compared_day'; // 照片上次和雲端對帳的日期
+  static const photosMissing = 'photos_missing'; // 對帳時手機和雲端都找不到的張數
   static const currentBaby = 'current_baby';
   static const babySeqMax = 'baby_seq_max';
   static const policyAck = 'policy_ack';

@@ -84,6 +84,13 @@ abstract final class Timing {
   /// 暫存檔(看過的雲端照片、選照片與匯出匯入留下的檔案)最多留這麼久。
   static const cacheKeep = Duration(days: 7);
 
+  /// 雲端的照片存了這麼久還沒有紀錄在用,對帳時才丟進垃圾桶:比較新的,可能是另一支手機剛上傳、
+  /// 紀錄還沒同步過來。
+  static const cloudUnusedKeep = Duration(days: 7);
+
+  /// 關掉「照片存到雲端」時要先把照片全部下載回來,中途斷網的話,已經下載的先留這麼久,下次接著做。
+  static const switchOffGoesOn = Duration(days: 1);
+
   /// 下載到一半的檔案,這麼久沒動就當作已經中斷。
   static const partAbandoned = Duration(hours: 1);
 

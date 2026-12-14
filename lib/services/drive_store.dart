@@ -11,7 +11,7 @@ import 'auth_service.dart';
 
 /// 雲端檔案的基本資料。
 class CloudFile {
-  const CloudFile({required this.id, required this.name, this.size, this.md5, this.trashed = false, this.props = const {}});
+  const CloudFile({required this.id, required this.name, this.size, this.md5, this.trashed = false, this.createdAt, this.props = const {}});
 
   final String id;
   final String name;
@@ -20,6 +20,9 @@ class CloudFile {
 
   /// 使用者把它丟進垃圾桶了(還查得到,但過一陣子會被 Google 刪掉)。
   final bool trashed;
+
+  /// 什麼時候存到雲端的。
+  final DateTime? createdAt;
 
   /// 檔案的 appProperties(同步用:不必下載內容就知道紀錄的版本)。
   final Map<String, String> props;
@@ -67,9 +70,13 @@ abstract class CloudStore {
   /// App 只看得到自己建立的檔案,檔名又是隨機編號,不會找錯。
   Future<CloudFile?> findByName(String name);
 
-  /// App 在使用者雲端硬碟裡的所有照片,不含垃圾桶裡的(刪除寶寶時用)。
+  /// App 在使用者雲端硬碟裡的所有照片,包含垃圾桶裡的(見 [CloudFile.trashed])。
   Future<List<CloudFile>> listPhotos();
 
+  /// 丟進雲端硬碟的垃圾桶(30 天內使用者還救得回來),或從垃圾桶還原。
+  Future<void> setTrashed(String fileId, bool trashed);
+
+  /// 永久刪除,不進垃圾桶。
   Future<void> delete(String fileId);
 }
 
@@ -81,7 +88,7 @@ class GoogleDriveStore implements CloudStore {
   /// true:使用者按了按鈕,沒有權限時可以跳出授權畫面。
   final bool interactive;
 
-  static const _fields = 'id,name,size,md5Checksum,trashed,appProperties';
+  static const _fields = 'id,name,size,md5Checksum,trashed,createdTime,appProperties';
   final Map<String, String> _folderCache = {};
 
   /// 一般操作(列表、讀寫小檔)的時間上限;上傳、下載大檔另外給長一點
@@ -139,6 +146,7 @@ class GoogleDriveStore implements CloudStore {
         size: f.size == null ? null : int.tryParse(f.size!),
         md5: f.md5Checksum,
         trashed: f.trashed ?? false,
+        createdAt: f.createdTime,
         props: {
           for (final e in (f.appProperties ?? const <String, String?>{}).entries)
             if (e.value != null) e.key: e.value!,
@@ -268,7 +276,7 @@ class GoogleDriveStore implements CloudStore {
         String? page;
         do {
           final list = await api.files.list(
-            q: "mimeType = 'image/jpeg' and trashed = false",
+            q: "mimeType = 'image/jpeg'",
             pageSize: 1000,
             pageToken: page,
             $fields: 'nextPageToken,files($_fields)',
@@ -278,6 +286,15 @@ class GoogleDriveStore implements CloudStore {
         } while (page != null);
         return out;
       });
+
+  @override
+  Future<void> setTrashed(String fileId, bool trashed) async {
+    try {
+      await _call((api) => api.files.update(drive.File(trashed: trashed), fileId, $fields: 'id'));
+    } on CloudError catch (e) {
+      if (e.kind != 'not_found') rethrow; // 已經永久刪除了
+    }
+  }
 
   @override
   Future<void> delete(String fileId) async {

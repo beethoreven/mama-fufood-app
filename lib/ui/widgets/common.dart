@@ -228,10 +228,10 @@ class _InfoPopoverState extends State<InfoPopover> {
 }
 
 /// 在畫面下方顯示一則提示(toast)。
-void toast(BuildContext context, String message) {
+void toast(BuildContext context, String message, {int seconds = 3}) {
   final messenger = ScaffoldMessenger.maybeOf(context);
   messenger?.hideCurrentSnackBar();
-  messenger?.showSnackBar(SnackBar(content: Text(message), duration: const Duration(seconds: 3)));
+  messenger?.showSnackBar(SnackBar(content: Text(message), duration: Duration(seconds: seconds)));
 }
 
 /// 二次確認。

@@ -80,6 +80,7 @@ class Services {
         final account = await store.getSetting(SyncKeys.account);
         return account == null || account == auth.user?.sub;
       },
+      everyRecordHere: (c) => sync.hasEveryRecord(c),
     );
     housekeeping = Housekeeping(photos: photos, diagnostics: diagnostics);
     sync = SyncEngine(
@@ -87,6 +88,7 @@ class Services {
       cloud: () => auth.signedIn ? GoogleDriveStore(auth, interactive: false) : null,
       enabled: () async => await store.getSetting(Keys.syncRecords) == '1',
     );
+    sync.onSynced = photos.processCloud;
     exporter = ExportService(store: store, photos: photos, appVersion: () => appVersion);
     importer = ImportService(store: store, photos: photos, api: api, appVersion: () => appVersion);
     feedback = FeedbackService(

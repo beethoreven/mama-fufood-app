@@ -210,7 +210,7 @@ Future<bool> _askReplace(BuildContext context, String name) async {
       builder: (ctx, setState) => AlertDialog(
         title: const Text('確定要取代嗎？'),
         content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('手機上「$name」的紀錄會全部換成匯入檔的，匯入檔裡沒有的照片也會刪除（包括這支手機存到雲端的），無法復原。請輸入寶寶名稱「$name」確認。'),
+          Text('手機上「$name」的紀錄會全部換成匯入檔的，匯入檔裡沒有的照片也會刪除，無法在 App 裡復原（已經存到雲端的，會移到雲端硬碟的垃圾桶）。請輸入寶寶名稱「$name」確認。'),
           const SizedBox(height: 8),
           TextField(controller: controller, autofocus: true, onChanged: (_) => setState(() {})),
         ]),

@@ -85,9 +85,14 @@ Future<bool> ensureSignedIn(BuildContext context, Services services, String why,
 }
 
 /// 打開或關掉「紀錄與雲端同步」。打開時走「第一次開啟同步」的流程(多筆衝突對話框)。
+/// 「照片存到雲端」跟著它:照片開著時不能關,不然雲端會留下一堆不知道是哪筆紀錄的照片。
 Future<void> setRecordSync(BuildContext context, Services services, bool on) async {
   final store = services.store;
   if (!on) {
+    if (await store.getSetting(Keys.syncPhotos) == '1') {
+      if (context.mounted) toast(context, '請先關閉「照片存到雲端」');
+      return;
+    }
     await store.setSetting(Keys.syncRecords, '0');
     return;
   }
@@ -104,17 +109,18 @@ Future<void> setRecordSync(BuildContext context, Services services, bool on) asy
   await services.sync.syncNow(reason: 'enabled');
 }
 
-/// 打開或關掉「照片存到雲端」。關掉只停止上傳新照片,已經在雲端的照片照常顯示。
+/// 打開或關掉「照片存到雲端」。要先打開「紀錄與雲端同步」;關掉之前先把全部照片下載回手機。
 Future<void> setPhotoSync(BuildContext context, Services services, bool on) async {
   final store = services.store;
   if (!on) {
-    final ok = await confirm(context,
-        title: '關閉照片存到雲端？',
-        message: '之後的新照片只存在手機上。已經存到雲端的照片會留在雲端，登入同一個帳號時照常顯示。',
-        ok: '關閉');
-    if (ok) await store.setSetting(Keys.syncPhotos, '0');
+    await _turnPhotosOff(context, services);
     return;
   }
+  if (await store.getSetting(Keys.syncRecords) != '1') {
+    if (context.mounted) toast(context, '請先打開「紀錄與雲端同步」');
+    return;
+  }
+  if (!context.mounted) return;
   if (!await ensureSignedIn(context, services, '照片存到雲端')) return;
   try {
     await services.auth.driveAccessToken(interactive: true);
@@ -122,11 +128,44 @@ Future<void> setPhotoSync(BuildContext context, Services services, bool on) asyn
     if (context.mounted) toast(context, '沒有取得雲端硬碟的權限，照片雲端沒有打開');
     return;
   }
+  await store.setSetting(Keys.photosSwitchingOff, null);
   await store.setSetting(Keys.syncPhotos, '1');
   await store.setSetting(SyncKeys.account, services.auth.user!.sub);
   AppLog.info('photos.cloud_enabled');
   services.photos.processCloud();
 }
+
+Future<void> _turnPhotosOff(BuildContext context, Services services) async {
+  if (!await ensureSignedIn(context, services, '把照片下載回手機')) return;
+  // 登入了別的帳號:開關已經跟著關掉了(afterSignIn)。
+  if (await services.store.getSetting(Keys.syncPhotos) != '1') return;
+  try {
+    await services.auth.driveAccessToken(interactive: true);
+    final bytes = await services.photos.bytesToBringBack();
+    if (!context.mounted) return;
+    final ok = await confirm(context,
+        title: '關閉照片存到雲端？',
+        message: '關閉前會先把全部照片下載回手機，${bytes == 0 ? '現在都已經在手機上' : '大約 ${megabytesText(bytes)}'}。'
+            '手機空間不足的話會取消，並清掉這次下載的照片。\n\n'
+            '關閉後，新照片只存在手機上；已經在雲端硬碟的照片會留著。',
+        ok: bytes == 0 ? '關閉' : '下載並關閉');
+    if (!ok) return;
+    final missing = await services.photos.bringAllBack();
+    if (context.mounted) {
+      toast(context, missing == 0 ? '已關閉，照片都在手機上了' : '已關閉，照片都在手機上了，只有 $missing 張在雲端硬碟裡找不到');
+    }
+  } on CloudError catch (e) {
+    if (!context.mounted) return;
+    toast(context, e.kind == 'no_room' || e.kind == 'busy' ? e.message : '${e.message}。還沒有關閉，已經下載的照片會先留著，再關一次就會接著做',
+        seconds: 8);
+  } catch (e) {
+    AppLog.warn('photos.off_failed', {'type': e.runtimeType.toString()});
+    if (context.mounted) toast(context, '連不上雲端硬碟，還沒有關閉，請稍後再試');
+  }
+}
+
+/// 檔案大小,例如「12.3 MB」。
+String megabytesText(int bytes) => bytes < 100 * 1024 ? '不到 0.1 MB' : '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
 
 /// 改名。沒開雲端同步:直接改。有開同步:改名就是另一個寶寶,
 /// 另外建立新名字的寶寶、複製目前的紀錄與照片,原本的寶寶保留。
@@ -315,7 +354,7 @@ Future<ConflictChoice> resolveConflicts(BuildContext context, Catalog? catalog, 
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
-            child: Text('衝突的日期：${conflictDaysText(conflicts)}\n可以先選「關閉雲端同步記錄」自己修改；'
+            child: Text('衝突的日期：${conflictDaysText(conflicts)}\n可以先選「關閉雲端同步記錄」自己修改（「照片存到雲端」也會一起關閉）；'
                 '最快的做法是「以雲端覆蓋本機」。'),
           ),
           SimpleDialogOption(onPressed: () => Navigator.pop(ctx, ConflictChoice.keepNewer), child: const Text('每筆保留較新的（建議）')),

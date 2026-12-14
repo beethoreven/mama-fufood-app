@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:drift/drift.dart';
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
@@ -12,8 +14,10 @@ import '../core/constants.dart';
 import '../core/files.dart';
 import '../core/log.dart';
 import '../core/text.dart';
+import '../core/time.dart';
 import '../data/database.dart';
 import '../data/store.dart';
+import 'auth_service.dart';
 import 'cache_leftovers.dart';
 import 'drive_store.dart';
 
@@ -35,7 +39,10 @@ class DraftPhoto {
 /// - 存在 files/photos/(不在 Android 自動備份的範圍)。
 /// - 「照片存到雲端」開著時上傳到使用者看得到的「媽媽記副食品/照片」資料夾;
 ///   上傳並確認成功(核對 MD5)後,手機上就不再保存正本。
-/// - 關掉開關只停止上傳新照片,已經在雲端的照片照常顯示。
+/// - 使用者關掉開關時,先把全部照片下載回手機才關([bringAllBack]);匯入、換帳號時 App 自己關的不下載,
+///   已經在雲端的照片照常顯示。
+/// - 刪照片時,雲端那一份丟進雲端硬碟的垃圾桶,不永久刪除:另一支手機可能還留著用到它的紀錄,
+///   之後對帳([_compareWithCloud])會還原。刪除整個寶寶才永久刪除。
 ///
 /// 雲端已經有的照片,手機上只留暫存(cache/photo_cloud/):剛加的、剛看過的、下載來看的。
 /// 檔案時間就是「最後一次看的時間」,[Timing.cacheKeep] 沒再看就刪。
@@ -49,11 +56,13 @@ class PhotoService {
     required this.cloudEnabled,
     this.recordsSynced = _no,
     this.rightAccount = _yes,
+    this.everyRecordHere = _noneHere,
     this.loadTimeout = PhotoSpec.loadTimeout,
   });
 
   static Future<bool> _no() async => false;
   static Future<bool> _yes() async => true;
+  static Future<bool> _noneHere(CloudStore _) async => false;
 
   final Store store;
 
@@ -71,6 +80,9 @@ class PhotoService {
   /// 登入的是不是存放這些照片的帳號。用別的帳號問,雲端對每個檔案都會回「找不到」,
   /// 不能當成已經被刪掉。
   final Future<bool> Function() rightAccount;
+
+  /// 雲端的每一筆紀錄,這支手機是不是都有了。少一筆就不能判斷哪些照片沒人用。
+  final Future<bool> Function(CloudStore cloud) everyRecordHere;
 
   static const folderPath = ['媽媽記副食品', '照片'];
 
@@ -179,7 +191,7 @@ class PhotoService {
     }
   }
 
-  /// 刪一張照片:手機上的馬上刪;雲端有一份的話標記「待刪」,登入時補刪。
+  /// 刪一張照片:手機上的馬上刪;雲端有一份的話標記「待刪」,登入時丟進雲端的垃圾桶。
   Future<void> remove(String id) async {
     await deleteFromPhone([id]);
     final row = await _row(id);
@@ -325,6 +337,8 @@ class PhotoService {
       await _registerLocalFiles();
       await _deletePending(c);
       await _endCached(c);
+      // 在上傳之前:雲端空間滿了的時候上傳會失敗,沒人用的照片還是要能清掉。
+      await _compareWithCloud(c);
       if (!await cloudEnabled()) return;
       await _freeUploaded(c);
       await _uploadPending(c);
@@ -373,7 +387,7 @@ class PhotoService {
         return;
       }
       final fileId = row.cloudFileId ?? (await c.findByName('${row.id}.jpg'))?.id;
-      if (fileId != null) await c.delete(fileId);
+      if (fileId != null) await c.setTrashed(fileId, true);
       await _deleteRow(row.id);
       AppLog.info('photo.cloud_deleted');
     });
@@ -403,19 +417,14 @@ class PhotoService {
       if (!await _isDue(f)) return;
       if (!needed) return deleteIfThere(f);
       AppLog.warn('photo.gone_from_cloud');
-      await _db.into(_db.photos).insertOnConflictUpdate(PhotosCompanion.insert(
-          id: id,
-          recordId: recordId,
-          createdAt: DateTime.now().toUtc().millisecondsSinceEpoch,
-          hasLocal: const Value(true),
-          cloudFileId: const Value(null),
-          cloudMd5: const Value(null)));
+      await _keepAsOwn(id, recordId);
       await f.rename((await _localFile(id)).path);
     });
   }
 
   /// 資料表說已經在雲端、手機上卻還有正本的(匯入時寫回來的、上次沒刪成的):再確認一次,確認了就不留正本。
   Future<void> _freeUploaded(CloudStore c) async {
+    if (await _switchingOff()) return;
     final rows = await (_db.select(_db.photos)
           ..where((x) => x.hasLocal.equals(true) & x.cloudFileId.isNotNull() & x.deleteFromCloud.equals(false)))
         .get();
@@ -434,6 +443,82 @@ class PhotoService {
       await _freeLocal(row.id, copy.md5);
     });
   }
+
+  /// 一天一次,紀錄都到齊之後:雲端的照片和紀錄比對,不管是哪一支手機上傳的。
+  ///
+  /// - 沒有紀錄在用,而且存了 [Timing.cloudUnusedKeep] 以上:丟進雲端硬碟的垃圾桶。
+  /// - 還在用,卻在垃圾桶:還原。
+  /// - 還在用,雲端沒有:手機上有就當成新照片,等一下重新上傳。
+  ///
+  /// 只看檔名是隨機編號的照片;使用者自己放的檔案、匯出檔都不碰。
+  Future<void> _compareWithCloud(CloudStore c) async {
+    if (!await recordsSynced()) return;
+    final today = '${TimeRules.taipeiToday()}';
+    if (await store.getSetting(Keys.photosComparedDay) == today) return;
+    // 一張都沒有在用的時候不比:剛重裝、紀錄還沒回來時,會把雲端的照片全部當成沒人用。
+    if ((await store.photosInUse()).isEmpty) return;
+    // ★ 先列雲端的檔案、再確認紀錄到齊、最後才看哪些在用:列完之後才出現的照片不會被判斷到。
+    final live = <String, List<CloudFile>>{}, trashed = <String, CloudFile>{};
+    for (final f in await c.listPhotos()) {
+      final id = p.basenameWithoutExtension(f.name);
+      if (!f.name.endsWith('.jpg') || !isUuid4(id)) continue;
+      f.trashed ? trashed[id] = f : (live[id] ??= []).add(f);
+    }
+    if (!await everyRecordHere(c)) {
+      AppLog.info('photo.compare_skipped');
+      return;
+    }
+    final before = DateTime.now().subtract(Timing.cloudUnusedKeep);
+    var cleared = 0, restored = 0, again = 0, missing = 0;
+    final used = await store.photosInUse();
+    for (final MapEntry(key: id, value: copies) in live.entries) {
+      if (used.containsKey(id)) continue;
+      for (final f in copies) {
+        if (f.createdAt == null || f.createdAt!.isAfter(before)) continue;
+        // 剛才這段時間可能匯入了用到它的紀錄,或關掉了紀錄同步。
+        if (!await recordsSynced() || (await store.photosInUse()).containsKey(id)) return;
+        await c.setTrashed(f.id, true);
+        if ((await _row(id))?.hasLocal == false) await _deleteRow(id);
+        cleared++;
+      }
+    }
+    for (final MapEntry(key: id, value: recordId) in used.entries) {
+      if (live.containsKey(id)) continue;
+      if (trashed[id] case final there?) {
+        await c.setTrashed(there.id, false);
+        // 整個資料夾被丟進垃圾桶的,只還原檔案沒有用:當成雲端沒有。
+        if ((await c.metadata(there.id))?.trashed == false) {
+          restored++;
+          continue;
+        }
+      }
+      final row = await _row(id);
+      final own = await _localFile(id), cached = await _cachedFile(id);
+      if (!await own.exists()) {
+        if (!await cached.exists()) {
+          missing++;
+          continue;
+        }
+        await cached.rename(own.path);
+      } else if (row != null && row.cloudFileId == null && row.hasLocal) {
+        continue; // 本來就在等上傳
+      }
+      await _keepAsOwn(id, recordId);
+      again++;
+    }
+    await store.setSetting(Keys.photosMissing, missing == 0 ? null : '$missing');
+    await store.setSetting(Keys.photosComparedDay, today);
+    AppLog.info('photo.compared', {'cleared': cleared, 'restored': restored, 'again': again, 'missing': missing});
+  }
+
+  /// 手機上的是最後一份:登記成還沒上傳的正本。
+  Future<void> _keepAsOwn(String id, String recordId) => _db.into(_db.photos).insertOnConflictUpdate(PhotosCompanion.insert(
+      id: id,
+      recordId: recordId,
+      createdAt: DateTime.now().toUtc().millisecondsSinceEpoch,
+      hasLocal: const Value(true),
+      cloudFileId: const Value(null),
+      cloudMd5: const Value(null)));
 
   Future<void> _uploadPending(CloudStore c) async {
     final used = await store.photosInUse();
@@ -471,8 +556,8 @@ class PhotoService {
       final kept = await (_db.update(_db.photos)..where((x) => x.id.equals(row.id) & x.deleteFromCloud.equals(false)))
           .write(PhotosCompanion(cloudFileId: Value(uploaded.id), cloudMd5: Value(md5)));
       if (kept == 0) {
-        // 上傳的時候照片被刪了:剛傳上去的也刪掉。
-        await c.delete(uploaded.id);
+        // 上傳的時候照片被刪了:剛傳上去的也丟掉。
+        await c.setTrashed(uploaded.id, true);
         return;
       }
       AppLog.info('photo.uploaded');
@@ -483,6 +568,7 @@ class PhotoService {
   /// 雲端確定有了,手機上不再保存正本:剛加的、剛看過的轉成暫存(搬過去,不多佔空間),
   /// 很久沒看的(匯入的)直接刪。[cloudMd5] 是雲端剛剛回報的;沒有回報就等於沒有核對過,不刪。
   Future<void> _freeLocal(String id, String? cloudMd5) async {
+    if (await _switchingOff()) return;
     final own = await _localFile(id);
     if (!await own.exists()) return;
     if (cloudMd5 == null || crypto.md5.convert(await own.readAsBytes()).toString() != cloudMd5) {
@@ -634,6 +720,122 @@ class PhotoService {
       } on FileSystemException {
         // 不在了,或改不了時間:頂多多留幾天。
       }
+    }
+  }
+
+  // ── 關掉「照片存到雲端」 ──
+
+  /// 正在把照片下載回手機(設定頁離開再回來,也要看得到還在跑)。
+  final bringingBack = ValueNotifier(false);
+
+  /// 紀錄在用、手機上沒有正本的照片。看紀錄,不看資料表:別支手機上傳的沒有資料列。
+  Future<List<String>> _elsewhere() async => [
+        for (final id in (await store.photosInUse()).keys)
+          if (!await (await _localFile(id)).exists()) id,
+      ];
+
+  Future<CloudStore> _cloudNow() async {
+    final c = cloud();
+    if (c == null) throw const CloudError('signed_out', '請先登入存放照片的 Google 帳號');
+    if (!await rightAccount()) throw const CloudError('other_account', '目前登入的帳號跟存放照片的帳號不同，請換回原本的帳號');
+    return c;
+  }
+
+  /// 關掉開關大約要下載多少位元組。
+  Future<int> bytesToBringBack() async {
+    final ids = {
+      for (final id in await _elsewhere())
+        if (!await (await _cachedFile(id)).exists()) id,
+    };
+    if (ids.isEmpty) return 0;
+    final sizes = {
+      for (final f in await (await _cloudNow()).listPhotos())
+        if (!f.trashed) p.basenameWithoutExtension(f.name): f.size ?? 0,
+    };
+    return ids.fold<int>(0, (sum, id) => sum + (sizes[id] ?? 0));
+  }
+
+  /// 剛剛才在關掉開關(包含斷網停下來的):手機上的正本先都留著,不然下次又要從頭下載。
+  Future<bool> _switchingOff() async {
+    final at = int.tryParse(await store.getSetting(Keys.photosSwitchingOff) ?? '');
+    if (at == null) return false;
+    return DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(at)).abs() < Timing.switchOffGoesOn;
+  }
+
+  Future<void> _stillSwitchingOff() =>
+      store.setSetting(Keys.photosSwitchingOff, '${DateTime.now().millisecondsSinceEpoch}');
+
+  /// 把全部照片下載回手機,都回來了才關掉開關。回傳雲端找不到的張數。雲端的照片不動。
+  ///
+  /// 沒有網路:停在這裡,已經下載的留著,下次接著做。手機空間不足:這次下載的刪掉(雲端都還有),
+  /// 開關維持開著,不然手機會一直是滿的。兩種都丟例外,[CloudError.message] 可以直接顯示。
+  Future<int> bringAllBack() async {
+    if (bringingBack.value) throw const CloudError('busy', '正在把照片下載回手機，請稍候');
+    bringingBack.value = true;
+    final downloaded = <String>[], moved = <String>[];
+    final missing = <String>{};
+    try {
+      await _stillSwitchingOff();
+      while (true) {
+        // 下載的時候可能又同步進來新的紀錄,所以做完再看一次。
+        final left = [for (final id in await _elsewhere()) if (!missing.contains(id)) id];
+        if (left.isEmpty) break;
+        for (final id in left) {
+          final own = await _localFile(id);
+          final cached = await _cachedFile(id);
+          if (await cached.exists()) {
+            await cached.rename(own.path);
+            moved.add(id);
+          } else {
+            final c = await _cloudNow();
+            final part = await _download(c, id);
+            if (part == null) {
+              missing.add(id);
+              continue;
+            }
+            try {
+              final expected = (await _cloudCopy(c, id))?.md5;
+              if (expected != null && crypto.md5.convert(await part.readAsBytes()).toString() != expected) {
+                throw const CloudError('other', '下載的照片不完整');
+              }
+              await part.rename(own.path);
+            } finally {
+              await deleteIfThere(part);
+            }
+            downloaded.add(id);
+          }
+          final recordId = (await store.photosInUse())[id];
+          if (recordId == null) {
+            await deleteIfThere(own); // 下載的時候被刪掉了
+            continue;
+          }
+          await registerImported(id, recordId);
+          // 每一張都記:照片很多時,可能要下載很久。
+          await _stillSwitchingOff();
+        }
+      }
+      await markUnseen(downloaded);
+      await store.setSetting(Keys.syncPhotos, '0');
+      await store.setSetting(Keys.photosSwitchingOff, null);
+      AppLog.info('photos.cloud_disabled', {'downloaded': downloaded.length, 'missing': missing.length});
+      return missing.length;
+    } catch (e, st) {
+      if (e is CloudError || e is NotSignedIn || e is DriveNotAuthorized || e is TimeoutException) rethrow;
+      AppLog.error('photos.bring_back_failed', e, st);
+      for (final id in downloaded) {
+        await deleteIfThere(await _localFile(id));
+      }
+      for (final id in moved) {
+        final own = await _localFile(id);
+        if (await own.exists()) await own.rename((await _cachedFile(id)).path);
+      }
+      for (final id in [...downloaded, ...moved]) {
+        await _setRow(id, const PhotosCompanion(hasLocal: Value(false)));
+      }
+      await store.setSetting(Keys.photosSwitchingOff, null);
+      throw const CloudError('no_room', '手機空間不足，下載失敗，所以沒有關閉。這次下載的照片已經清掉，雲端的照片都還在。請先騰出空間再試');
+    } finally {
+      bringingBack.value = false;
     }
   }
 

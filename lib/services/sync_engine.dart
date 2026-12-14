@@ -83,6 +83,9 @@ class SyncEngine extends ChangeNotifier {
   /// 合併時遇到預期外的狀況(例如同名的寶寶):畫面跳「資料整合出現問題」並提供回報。
   Future<void> Function(MergeProblem problem)? onMergeProblem;
 
+  /// 每次同步成功之後:照片要等紀錄都到齊了才能和雲端對帳。
+  void Function()? onSynced;
+
   SyncState state = SyncState.idle;
 
   /// 測試用:直接設定狀態並通知畫面(真的同步要連雲端硬碟)。
@@ -157,6 +160,7 @@ class SyncEngine extends ChangeNotifier {
       await store.setSetting(SyncKeys.lastOk, '${_now()}');
       await store.setSetting(SyncKeys.lastError, null);
       AppLog.info('sync.ok');
+      onSynced?.call();
     } on MergeProblem catch (e, st) {
       // 預期外的資料狀況:不重試(重試也一樣),交給畫面說明並讓使用者回報。
       state = SyncState.failed;
@@ -416,6 +420,8 @@ class SyncEngine extends ChangeNotifier {
     final choice = ask == null ? ConflictChoice.keepNewer : await ask(list);
     AppLog.info('sync.conflict_choice', {'choice': choice});
     if (choice == ConflictChoice.stopSync) {
+      // 照片開關跟著紀錄同步,不能只剩它開著。
+      await store.setSetting(Keys.syncPhotos, '0');
       await store.setSetting(Keys.syncRecords, '0');
       throw const SyncStopped();
     }
@@ -577,6 +583,18 @@ class SyncEngine extends ChangeNotifier {
       AppLog.warn('sync.refresh_failed', {'type': e.runtimeType.toString()});
       return false;
     }
+  }
+
+  /// 雲端的每一筆紀錄(含刪除標記),這支手機是不是都已經有最新的內容。
+  Future<bool> hasEveryRecord(CloudStore c) async {
+    final files = await c.listAppData(CloudNames.recordPrefix);
+    final locals = {for (final r in await _db.select(_db.records).get()) CloudNames.record(r.id): r};
+    for (final f in files) {
+      final r = _RemoteRecord(f);
+      final local = locals[f.name];
+      if (r.deleted ? local != null && !local.deleted : local?.cloudUpdatedAt != r.updatedAt) return false;
+    }
+    return true;
   }
 
   /// 刪除寶寶時:雲端上屬於這個寶寶的紀錄檔(有開同步時)。

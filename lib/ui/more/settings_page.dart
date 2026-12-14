@@ -15,7 +15,7 @@ import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/wheel_picker.dart';
 
-/// App 設定:週起始日、主題、紀錄同步開關、照片雲端開關(含固定提醒文字)、
+/// App 設定:週起始日、主題、紀錄同步開關、照片雲端開關(要先開紀錄同步)、
 /// 需登入才能更新公用資料的說明、App 版本與各資料集版本及最後檢查時間、手動「檢查更新」、
 /// 開放原始碼授權。
 class SettingsPage extends ConsumerStatefulWidget {
@@ -35,6 +35,15 @@ final syncStateProvider = Provider<SyncState>((ref) {
   return sync.state;
 });
 
+/// 正在把照片下載回手機(關掉「照片存到雲端」之前)。一樣看服務的狀態,離開再回來還是鎖著。
+final bringingPhotosBackProvider = Provider<bool>((ref) {
+  final running = ref.watch(servicesProvider).photos.bringingBack;
+  void listener() => ref.invalidateSelf();
+  running.addListener(listener);
+  ref.onDispose(() => running.removeListener(listener));
+  return running.value;
+});
+
 class _SettingsPageState extends ConsumerState<SettingsPage> {
   bool _checking = false;
   bool _toggling = false;
@@ -47,13 +56,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final user = ref.watch(authUserProvider);
     final syncing = ref.watch(syncStateProvider) == SyncState.syncing;
     // 開關的處理中(例如等雲端硬碟授權)或同步正在跑:兩個雲端開關都先鎖住。
-    final cloudLocked = _toggling || syncing;
+    final bringingBack = ref.watch(bringingPhotosBackProvider);
+    final cloudLocked = _toggling || syncing || bringingBack;
     final catalog = ref.watch(catalogProvider).value;
     final c = context.colors;
     final store = services.store;
     final lastCheck = int.tryParse(raw[CheckKeys.lastAt] ?? '');
     final lastSync = int.tryParse(raw[SyncKeys.lastOk] ?? '');
     final syncError = raw[SyncKeys.lastError];
+    final missingPhotos = raw[Keys.photosMissing];
     String fmt(int? ms) {
       if (ms == null) return '還沒有';
       final t = DateTime.fromMillisecondsSinceEpoch(ms);
@@ -113,7 +124,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ),
       ]),
       section('雲端', [
-        if (syncing)
+        if (bringingBack)
+          const ListTile(
+            leading: SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2.5)),
+            title: Text('正在把照片下載回手機，請勿關閉 App'),
+            subtitle: Text('全部下載完才會關閉「照片存到雲端」'),
+          )
+        else if (syncing)
           ListTile(
             leading: const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2.5)),
             title: const Text('正在同步，請勿關閉 App'),
@@ -140,7 +157,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ),
         SwitchListTile(
           title: const Text('照片存到雲端'),
-          subtitle: Text(paused ? '已暫停（未登入）' : '存到你的雲端硬碟「媽媽記副食品/照片」資料夾。確定上傳成功後，手機上的那一份 7 天沒看就會刪掉，之後要看時再下載'),
+          subtitle: Text(paused
+              ? '已暫停（未登入）'
+              : '${settings.syncRecords || settings.syncPhotos ? '' : '要先打開「紀錄與雲端同步」。'}'
+                  '存到你的雲端硬碟「媽媽記副食品/照片」資料夾。確定上傳成功後，手機上的那一份 7 天沒看就會刪掉，之後要看時再下載'),
           value: settings.syncPhotos,
           onChanged: cloudLocked
               ? null
@@ -153,12 +173,17 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   }
                 },
         ),
-        // 固定的提醒文字,不能關掉。
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-          child: Text('只開「照片存到雲端」、沒開「紀錄與雲端同步」時，手機遺失後照片會留在你的雲端硬碟，但對應的紀錄會遺失。',
-              style: Theme.of(context).textTheme.bodySmall!.copyWith(color: c.warn)),
-        ),
+        for (final warning in [
+          // 以前的版本可以只開照片;現在不行,請使用者把紀錄同步也打開。
+          if (settings.syncPhotos && !settings.syncRecords)
+            '「照片存到雲端」開著，但「紀錄與雲端同步」沒有開。手機遺失後只剩照片，對應的紀錄會遺失；其他手機也會以為這些照片沒有人用。請打開「紀錄與雲端同步」。',
+          if (settings.syncRecords && missingPhotos != null)
+            '有 $missingPhotos 張照片在手機和雲端硬碟都找不到。可能還沒從另一支手機上傳；如果是把雲端硬碟的「媽媽記副食品」資料夾丟進垃圾桶了，請把整個資料夾還原。',
+        ])
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            child: Text(warning, style: Theme.of(context).textTheme.bodySmall!.copyWith(color: c.warn)),
+          ),
         if (settings.syncRecords && user != null)
           ListTile(
             leading: const Icon(Icons.sync_rounded),

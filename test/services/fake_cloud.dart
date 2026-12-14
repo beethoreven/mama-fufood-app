@@ -17,6 +17,18 @@ class FakeCloud implements CloudStore {
   /// 使用者看得到的資料夾裡的檔名。
   List<String> get visible => [for (final e in files.values) if (!e.appData && !e.trashed) e.name];
 
+  /// 使用者把整個資料夾丟進垃圾桶:只還原裡面的檔案沒有用。
+  bool folderTrashed = false;
+
+  /// 使用者的雲端硬碟滿了。
+  bool full = false;
+
+  /// 再下載這麼多個檔案之後,手機就沒有空間了。
+  int? phoneFullAfter;
+
+  /// 再下載這麼多個檔案之後就斷網。
+  int? downloadsLeft;
+
   /// 下載永遠不回應(模擬網路卡住)。
   bool hangDownloads = false;
 
@@ -70,6 +82,7 @@ class FakeCloud implements CloudStore {
   @override
   Future<CloudFile> upload(String folderId, String name, Stream<List<int>> data, int length, String mime) async {
     _check();
+    if (full) throw const CloudError('storage_full', '你的 Google 雲端硬碟空間不足');
     final bytes = <int>[];
     await for (final chunk in data) {
       bytes.addAll(chunk);
@@ -82,6 +95,14 @@ class FakeCloud implements CloudStore {
   @override
   Future<void> downloadToFile(String fileId, File target) async {
     _check();
+    if (downloadsLeft case final n?) {
+      if (n == 0) throw const CloudError('network', '無法連上 Google 雲端硬碟，請確認網路後再試');
+      downloadsLeft = n - 1;
+    }
+    if (phoneFullAfter case final n?) {
+      if (n == 0) throw const FileSystemException('No space left on device');
+      phoneFullAfter = n - 1;
+    }
     if (hangDownloads) await Completer<void>().future;
     final e = files[fileId];
     if (e == null) throw const CloudError('not_found', 'not found');
@@ -109,8 +130,16 @@ class FakeCloud implements CloudStore {
     _check();
     return [
       for (final e in files.entries)
-        if (!e.value.appData && !e.value.trashed && e.value.name.endsWith('.jpg')) e.value.toCloud(e.key),
+        if (!e.value.appData && e.value.name.endsWith('.jpg')) e.value.toCloud(e.key),
     ];
+  }
+
+  @override
+  Future<void> setTrashed(String fileId, bool trashed) async {
+    _check();
+    final e = files[fileId];
+    if (e == null) return;
+    if (trashed || !folderTrashed) e.trashed = trashed;
   }
 
   @override
@@ -129,6 +158,7 @@ class FakeEntry {
   final bool appData;
   final String? folder;
   bool trashed = false;
+  DateTime createdAt = DateTime.now();
   bool hideMd5 = false;
 
   CloudFile toCloud(String id) => CloudFile(
@@ -137,5 +167,6 @@ class FakeEntry {
       size: bytes.length,
       md5: hideMd5 ? null : crypto.md5.convert(bytes).toString(),
       trashed: trashed,
+      createdAt: createdAt,
       props: Map.of(props));
 }
