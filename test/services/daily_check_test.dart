@@ -190,4 +190,47 @@ void main() {
     expect(await store.getDataset('units'), isNull);
     expect(await store.getSetting(CheckKeys.lastOkDay), '${TimeRules.taipeiToday()}');
   });
+
+  test('檢查更新也會說 App 有沒有新版本；開 App 時每個版本只提醒一次', () async {
+    final store = Store(AppDb(NativeDatabase.memory()));
+    addTearDown(store.db.close);
+    await store.setSetting('auth_user', jsonEncode({'sub': 'u1', 'email': 'mom@example.com'}));
+    await store.setSetting('auth_app_token', 'mff1.x.y');
+    await store.setSetting('auth_app_token_exp', '${DateTime.now().add(const Duration(days: 100)).millisecondsSinceEpoch ~/ 1000}');
+    final auth = AuthService(StoreAuthStorage(store));
+    await auth.init();
+    Object? latest;
+    var minVersion = '0.1.0';
+    final api = ApiClient(auth, baseUrl: 'https://backend.test', client: MockClient((req) async => http.Response(
+        jsonEncode({
+          'min_app_version': minVersion,
+          'force_update': DailyCheckService.compareVersions('3.5.0', minVersion) < 0,
+          'latest_version': latest,
+          'checks_left': 9,
+          'datasets': {},
+        }),
+        200,
+        headers: {'content-type': 'application/json'})));
+    final check = DailyCheckService(store: store, auth: auth, api: api, appVersion: () => '3.5.0');
+
+    expect(await check.run(), '公用資料已是最新', reason: '伺服器不知道時，不說 App 已是最新');
+    latest = '3.5.0';
+    expect(await check.run(), 'App 已是最新版，公用資料已是最新');
+    expect(await check.takeNewVersion(), isNull);
+
+    latest = '3.10.0';
+    expect(await check.run(), '有新版本 3.10.0 可以下載。公用資料已是最新');
+    expect(await check.takeNewVersion(), '3.10.0');
+    expect(await check.takeNewVersion(), isNull, reason: '提醒過了');
+    latest = null;
+    expect(await check.run(), startsWith('有新版本 3.10.0'), reason: '伺服器暫時不知道，留著上次的');
+    latest = 'v4';
+    await check.run();
+    expect(await store.getSetting(CheckKeys.latestVersion), '3.10.0', reason: '不是版本號就不理');
+
+    latest = '4.0.0';
+    minVersion = '4.0.0';
+    await check.run();
+    expect(await check.takeNewVersion(), isNull, reason: '強制更新的畫面已經叫人更新了');
+  });
 }

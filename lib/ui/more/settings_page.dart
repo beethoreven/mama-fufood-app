@@ -16,6 +16,7 @@ import '../shell.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/wheel_picker.dart';
+import 'text_pages.dart' show openLink;
 
 /// App 設定:週起始日、主題、紀錄同步開關、照片雲端開關(要先開紀錄同步)、
 /// 需登入才能更新公用資料的說明、App 版本與各資料集版本及最後檢查時間、手動「檢查更新」、
@@ -67,6 +68,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final lastSync = int.tryParse(raw[SyncKeys.lastOk] ?? '');
     final syncError = raw[SyncKeys.lastError];
     final missingPhotos = raw[Keys.photosMissing];
+    final latest = raw[CheckKeys.latestVersion];
+    final newer = latest != null && DailyCheckService.compareVersions(services.appVersion, latest) < 0 ? latest : null;
     String fmt(int? ms) {
       if (ms == null) return '還沒有';
       final t = DateTime.fromMillisecondsSinceEpoch(ms);
@@ -218,7 +221,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           onTap: _checking || !Env.backendConfigured
               ? null
               : () async {
-                  if (!await ensureSignedIn(context, services, '檢查公用資料的更新', backend: true)) return;
+                  if (!await ensureSignedIn(context, services, '檢查更新', backend: true)) return;
                   setState(() => _checking = true);
                   final message = await services.check.run();
                   if (!mounted) return;
@@ -226,7 +229,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   if (context.mounted) toast(context, message);
                 },
         ),
-        ListTile(title: const Text('App 版本'), subtitle: Text('${services.appVersion}(${services.buildNumber})')),
+        ListTile(
+          title: const Text('App 版本'),
+          subtitle: Text('${services.appVersion}(${services.buildNumber})${newer == null ? '' : '，有新版本 $newer 可以下載'}'),
+          trailing: newer == null
+              ? null
+              : TextButton(onPressed: () => openLink(context, UpdateLinks.website), child: const Text('下載')),
+        ),
         ListTile(
           title: const Text('開放原始碼授權'),
           subtitle: const Text('本 App 使用的套件與字型（Noto Sans TC 等）的授權條款'),

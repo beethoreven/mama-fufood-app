@@ -22,6 +22,12 @@ abstract final class CheckKeys {
   /// 伺服器最後一次確認「要強制更新」的時間(毫秒),見 DailyCheckService.blocks。
   static const forceAt = 'force_confirmed_at';
   static const notice = 'dataset_notice';
+
+  /// 伺服器說的最新 App 版本(伺服器不知道時留著上次的)。
+  static const latestVersion = 'latest_version';
+
+  /// 開 App 時已經提醒過的新版本:每個版本只提醒一次。
+  static const latestNotified = 'latest_notified';
 }
 
 /// 強制更新畫面的「前往更新」能打開的網址。更新網址是後端給的;後端被入侵時,不能讓它把所有人
@@ -55,7 +61,7 @@ class ForceUpdate {
   final String url;
 }
 
-/// 每日檢查:登入後,開 App 時每天自動檢查一次公用資料的版本與
+/// 每日檢查:登入後,開 App 時每天自動檢查一次公用資料的版本、最新的 App 版本與
 /// 最低可用 App 版本;失敗至少間隔 2 小時、一天最多重試 5 次;App 設定也可以手動檢查
 /// (和自動檢查共用伺服器的每日 10 次)。「一天」以台北時間計。
 class DailyCheckService extends ChangeNotifier {
@@ -98,6 +104,21 @@ class DailyCheckService extends ChangeNotifier {
       reason: await store.getSetting(CheckKeys.forceReason) ?? '',
       url: await store.getSetting(CheckKeys.forceUrl) ?? '',
     );
+  }
+
+  /// 比現在新的 App 版本;沒有是 null。被強制更新擋住時也是 null(那個畫面已經叫人更新了)。
+  Future<String?> newVersion() async {
+    final latest = await store.getSetting(CheckKeys.latestVersion);
+    if (latest == null || compareVersions(appVersion(), latest) >= 0 || await forceUpdate() != null) return null;
+    return latest;
+  }
+
+  /// 開 App 時還沒提醒過的新版本;取走就算提醒過。
+  Future<String?> takeNewVersion() async {
+    final newer = await newVersion();
+    if (newer == null || newer == await store.getSetting(CheckKeys.latestNotified)) return null;
+    await store.setSetting(CheckKeys.latestNotified, newer);
+    return newer;
   }
 
   /// 開 App 或回到前景時呼叫。
@@ -177,6 +198,10 @@ class DailyCheckService extends ChangeNotifier {
         await store.setSetting(CheckKeys.forceMin, null);
         await store.setSetting(CheckKeys.forceAt, null);
       }
+      final latest = res['latest_version'];
+      if (latest is String && RegExp(r'^\d+\.\d+\.\d+$').hasMatch(latest)) {
+        await store.setSetting(CheckKeys.latestVersion, latest);
+      }
       await store.setSetting(CheckKeys.lastOkDay, today);
       await store.setSetting(CheckKeys.lastAt, '${DateTime.now().millisecondsSinceEpoch}');
       await store.setSetting(CheckKeys.checksLeft, '${res['checks_left'] ?? ''}');
@@ -186,10 +211,18 @@ class DailyCheckService extends ChangeNotifier {
       if (renewed is String && renewedExp is int) await auth.renewBackendToken(renewed, renewedExp);
       AppLog.info('check.ok', {'updated': updated, 'rejected': rejected, 'force': res['force_update'] == true});
       notifyListeners();
-      if (notice != null) return notice;
-      // 不合規則的內容沒有存。這次檢查還是算成功:同一天再試,拿到的也是同一份。
-      if (rejected > 0) return '收到的公用資料有問題，先繼續用手機上的清單';
-      return updated > 0 ? '已更新公用資料' : '公用資料已是最新';
+      final data = notice ??
+          // 不合規則的內容沒有存。這次檢查還是算成功:同一天再試,拿到的也是同一份。
+          (rejected > 0
+              ? '收到的公用資料有問題，先繼續用手機上的清單'
+              : updated > 0
+                  ? '已更新公用資料'
+                  : '公用資料已是最新');
+      final newer = await newVersion();
+      if (newer != null) return '有新版本 $newer 可以下載。$data';
+      // 不知道最新版是哪一版時,不能說已是最新。
+      final known = await store.getSetting(CheckKeys.latestVersion);
+      return known != null && compareVersions(appVersion(), known) >= 0 ? 'App 已是最新版，$data' : data;
     } on ApiError catch (e) {
       AppLog.warn('check.failed', {'status': e.status, 'code': e.code});
       if (e.isDailyLimit) {

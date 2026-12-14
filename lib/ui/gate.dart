@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../core/log.dart';
 import '../data/store.dart';
 import '../services/daily_check.dart';
+import '../services/services.dart';
 import '../state/providers.dart';
 import 'first_run/first_baby_page.dart';
 import 'first_run/principles_page.dart';
@@ -56,8 +57,29 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
       AppLog.info('app.resumed');
       final services = ref.read(servicesProvider);
       unawaited(services.housekeeping.onReturn());
-      unawaited(services.onForeground());
+      unawaited(services.onForeground().then((_) => _offerNewVersion()));
     }
+  }
+
+  /// 有新版本:每個版本提醒一次。
+  Future<void> _offerNewVersion() async {
+    if (!mounted || !_startedForeground) return;
+    final services = ref.read(servicesProvider);
+    final newer = await services.check.takeNewVersion();
+    final ctx = widget.navigatorKey.currentContext;
+    if (newer == null || ctx == null || !ctx.mounted) return;
+    final go = await showDialog<bool>(
+      context: ctx,
+      builder: (c) => AlertDialog(
+        title: const Text('有新版本'),
+        content: Text('媽媽記副食品 $newer 已經可以下載（目前是 ${services.appVersion}）。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('之後再說')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('前往下載')),
+        ],
+      ),
+    );
+    if (go == true && ctx.mounted) await openLink(ctx, UpdateLinks.website);
   }
 
   Future<void> _startOnce() async {
@@ -66,7 +88,13 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
     final services = ref.read(servicesProvider);
     installConflictResolver(services, widget.navigatorKey, ref);
     await services.auth.init();
-    unawaited(services.onForeground());
+    final opened = services.onForeground();
+    await _askAboutCrash(services);
+    await opened;
+    await _offerNewVersion();
+  }
+
+  Future<void> _askAboutCrash(Services services) async {
     // App 異常關閉後,下次開啟時提示(一天最多一次;只提示,不自動送)。
     final exit = await services.diagnostics.unexpectedExit();
     if (exit == null || !mounted) return;
