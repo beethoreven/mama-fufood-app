@@ -13,10 +13,52 @@ import 'drive_store.dart';
 /// 傳了多少。waiting:連線斷了,正在等著重試。
 typedef TransferProgress = void Function(int done, int total, {bool waiting});
 
+/// 斷線之後要等多久、什麼時候放棄(見 [TransferSpec])。
+class Patience {
+  Patience({this.waits = TransferSpec.waits, this.giveUp = TransferSpec.giveUp});
+
+  final List<Duration> waits;
+  final Duration giveUp;
+  final _stuck = Stopwatch()..start();
+  var failures = 0;
+
+  /// 有進度了:重新算。
+  void progress() {
+    failures = 0;
+    _stuck.reset();
+  }
+
+  /// 又失敗了一次:等多久再試;null 是該放棄了。
+  ///
+  /// 不能只看時間:App 被系統暫停很久再回來時,時間早就過了,卻一次都還沒重試。
+  Duration? next() {
+    final n = failures++;
+    if (n < waits.length) return waits[n];
+    return _stuck.elapsed < giveUp ? waits.last : null;
+  }
+
+  /// 做 [action],連不上就等一下再試,到該放棄時把例外丟出去。
+  Future<T> tryAgain<T>(Future<T> Function() action, {void Function()? waiting}) async {
+    while (true) {
+      try {
+        final result = await action();
+        progress();
+        return result;
+      } catch (e) {
+        if (e is! TimeoutException && !(e is CloudError && e.mayRecover)) rethrow;
+        final wait = next();
+        if (wait == null) rethrow;
+        waiting?.call();
+        await Future<void>.delayed(wait);
+      }
+    }
+  }
+}
+
 /// 大檔(匯出檔可能有幾百 MB)的上傳與下載。
 ///
 /// 不限制總共要多久,只看有沒有進度:連線斷掉、換網路(行動網路 ↔ Wi‑Fi)或太久沒有動靜時,
-/// 先問清楚已經到了哪裡,再從那裡接著傳;連續好幾次都沒有任何進度才放棄。
+/// 先問清楚已經到了哪裡,再從那裡接著傳;一直沒有任何進度才放棄(見 [Patience])。
 /// googleapis 內建的分段上傳只在伺服器回錯誤代碼時重試,連線一斷就整個失敗,所以這裡自己做。
 class DriveTransfer {
   DriveTransfer({
@@ -24,21 +66,21 @@ class DriveTransfer {
     required this.dropToken,
     Uri? host,
     this.quiet = TransferSpec.quiet,
-    this.waits = TransferSpec.waits,
+    Patience? patience,
     this.chunk = TransferSpec.chunk,
-  }) : host = host ?? Uri.parse('https://www.googleapis.com');
+  })  : host = host ?? Uri.parse('https://www.googleapis.com'),
+        patience = patience ?? Patience();
 
   final Future<String> Function() token;
   final Future<void> Function(String token) dropToken;
   final Uri host;
   final Duration quiet;
-  final List<Duration> waits;
+  final Patience patience;
   final int chunk;
 
   http.Client? _client;
   String? _token;
   var _refusedInRow = 0;
-  var _failures = 0;
 
   /// 上傳,回傳雲端的檔案資料([fields] 指定的欄位)。
   Future<Map<String, Object?>> upload({
@@ -67,7 +109,7 @@ class DriveTransfer {
           }
           if (answer.received > best) {
             best = answer.received;
-            _failures = 0;
+            patience.progress();
           } else if (answer.received >= total || (!ask && answer.received <= offset)) {
             throw const _Again('no_progress');
           }
@@ -121,7 +163,7 @@ class DriveTransfer {
               have += parts.current.length;
               if (have > best) {
                 best = have;
-                _failures = 0;
+                patience.progress();
               }
               if (total > 0) progress?.call(have, total);
             }
@@ -233,22 +275,21 @@ class DriveTransfer {
       if (old != null) await dropToken(old);
       return const _Again('token');
     }
-    if (status >= 500 || const [408, 429].contains(status) || const ['rateLimitExceeded', 'userRateLimitExceeded'].contains(reason)) {
-      return _Again('$status');
-    }
-    return driveRefusal(status, reason);
+    final refusal = driveRefusal(status, reason);
+    return refusal.mayRecover ? _Again('$status') : refusal;
   }
 
   Future<void> _waitAfter(Object e, void Function() tell) async {
     // 再試也不會好的:手機的檔案讀寫失敗(例如空間不足)、沒有登入或權限、雲端明確拒絕。
     if (e is CloudError || e is FileSystemException || e is NotSignedIn || e is DriveNotAuthorized) throw e;
     _close();
-    AppLog.warn('drive.transfer_retry', {'n': _failures + 1, 'why': e is _Again ? e.why : e.runtimeType.toString()});
-    if (_failures >= waits.length) {
+    final wait = patience.next();
+    AppLog.warn('drive.transfer_retry', {'n': patience.failures, 'why': e is _Again ? e.why : e.runtimeType.toString()});
+    if (wait == null) {
       throw const CloudError('network', '連線一直中斷，這次沒有完成。請到網路穩定的地方再試一次');
     }
     tell();
-    await Future<void>.delayed(waits[_failures++]);
+    await Future<void>.delayed(wait);
   }
 
   void _close() {

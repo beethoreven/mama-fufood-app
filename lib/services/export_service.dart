@@ -6,7 +6,6 @@ import 'package:drift/drift.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
-import '../core/constants.dart';
 import '../core/log.dart';
 import '../core/time.dart';
 import '../data/store.dart';
@@ -40,14 +39,14 @@ class ExportResult {
 /// 一個檔包含這支手機上的全部寶寶;整份加密(包含照片);存到使用者自己的雲端硬碟
 /// 「媽媽記副食品」資料夾。沒有任何紀錄也可以匯出(裡面有設定)。
 class ExportService {
-  ExportService({required this.store, required this.photos, required this.appVersion, this.photoWaits = TransferSpec.waits});
+  ExportService({required this.store, required this.photos, required this.appVersion, this.patience = Patience.new});
 
   final Store store;
   final PhotoService photos;
   final String Function() appVersion;
 
-  /// 照片下載斷線時,每次等多久再試(測試會改短)。
-  final List<Duration> photoWaits;
+  /// 每一步斷線時等多久、什麼時候放棄(測試會改短)。
+  final Patience Function() patience;
 
   static const folder = ['媽媽記副食品'];
 
@@ -107,7 +106,7 @@ class ExportService {
         progress?.call('整理照片 ${i + 1}／${photoIds.length}');
         // 照片只在雲端時先下載,斷線會等恢復再試;任何一張還是失敗,整份匯出失敗(備份要嘛完整、要嘛不做)。
         final bytes = await photos.bytesOf(id,
-            waits: photoWaits, waiting: () => progress?.call('網路中斷，等恢復後接著下載照片（${i + 1}／${photoIds.length}）'));
+            patience: patience(), waiting: () => progress?.call('網路中斷，等恢復後接著下載照片（${i + 1}／${photoIds.length}）'));
         if (bytes == null) {
           await encoder.close();
           throw const ExportProblem('有照片無法從雲端下載，這次沒有匯出。請確認網路後再試。');
@@ -120,7 +119,8 @@ class ExportService {
       await encoder.close();
 
       progress?.call('加密');
-      final key = await ExportKeys(cloud).getOrCreate();
+      void waiting() => progress?.call('網路中斷，等恢復後接著做');
+      final key = await patience().tryAgain(ExportKeys(cloud).getOrCreate, waiting: waiting);
       final header = MffHeader(
         formatVersion: ExportFormat.version,
         appVersion: appVersion(),
@@ -133,15 +133,16 @@ class ExportService {
 
       progress?.call('上傳到雲端硬碟');
       final name = fileName(DateTime.now());
-      final folderId = await cloud.folder(folder);
+      final folderId = await patience().tryAgain(() => cloud.folder(folder), waiting: waiting);
       final uploaded =
-          await cloud.uploadLarge(folderId, name, mff, 'application/octet-stream', progress: _transferStep('上傳到雲端硬碟', progress));
+          await cloud.uploadLarge(folderId, name, mff, 'application/octet-stream',
+              progress: _transferStep('上傳到雲端硬碟', progress), patience: patience());
       uploadedId = uploaded.id;
 
       // 匯出後立即驗證:重新讀回、逐段解密,核對紀錄筆數與每張照片都在。
       progress?.call('驗證');
       final back = File(p.join(tmp.path, 'back.mff'));
-      await cloud.downloadLarge(uploaded.id, back, progress: _transferStep('讀回來檢查', progress));
+      await cloud.downloadLarge(uploaded.id, back, progress: _transferStep('讀回來檢查', progress), patience: patience());
       final backZip = File(p.join(tmp.path, 'back.zip'));
       await MffCrypto.decryptFile(mff: back, out: backZip, key: key.bytes);
       final archive = ZipDecoder().decodeStream(InputFileStream(backZip.path));
@@ -168,7 +169,7 @@ class ExportService {
       throw const ExportProblem('匯出沒有成功，請再試一次。（壞掉的檔案已刪除）');
     } on CloudError catch (e) {
       if (e.isStorageFull) throw const ExportProblem('你的 Google 雲端硬碟空間不足，這次沒有匯出。');
-      if (uploadedId != null && e.kind == 'network') {
+      if (uploadedId != null && e.mayRecover) {
         throw const ExportProblem('匯出檔已經存到雲端硬碟，但是網路中斷，沒有讀回來檢查完。請到網路穩定的地方再匯出一次。');
       }
       throw ExportProblem(e.message);

@@ -20,6 +20,7 @@ import '../data/store.dart';
 import 'auth_service.dart';
 import 'cache_leftovers.dart';
 import 'drive_store.dart';
+import 'drive_transfer.dart';
 import 'long_work.dart';
 
 /// 編輯中的照片:已經存在的(只有編號),或剛選的(暫存檔,還沒存進紀錄)。
@@ -276,13 +277,19 @@ class PhotoService {
 
   /// 從雲端下載成暫存資料夾裡的 .part,由呼叫端改名或刪掉;雲端找不到回 null。
   /// 每次下載用不同的檔名:等太久放棄之後,前一個下載可能還在寫。
-  Future<File?> _download(CloudStore store, String id) async {
+  /// [patience]:匯出用,只看有沒有進度、斷線接著下載,不限總時間。
+  Future<File?> _download(CloudStore store, String id, {Patience? patience, void Function()? tellWaiting}) async {
+    Future<void> get(String fileId, File to) => patience == null
+        ? store.downloadToFile(fileId, to)
+        : store.downloadLarge(fileId, to, patience: patience, progress: (_, _, {bool waiting = false}) {
+            if (waiting) tellWaiting?.call();
+          });
     final part = File('${(await _cachedFile(id)).path}.${newId()}.part');
     try {
       final known = (await _row(id))?.cloudFileId;
       if (known != null) {
         try {
-          await store.downloadToFile(known, part);
+          await get(known, part);
           return part;
         } on CloudError catch (e) {
           if (e.kind != 'not_found') rethrow;
@@ -291,7 +298,7 @@ class PhotoService {
       // 另一支手機上傳的照片:用檔名找。
       final named = await store.findByName('$id.jpg');
       if (named == null) return null;
-      await store.downloadToFile(named.id, part);
+      await get(named.id, part);
       return part;
     } catch (_) {
       await deleteIfThere(part);
@@ -702,8 +709,8 @@ class PhotoService {
   }
 
   /// 匯出與複製用:照片的位元組;拿不到回 null。不算「看過」,為這件事下載的也不留在手機上。
-  /// [waits]:下載時斷線或卡住,每次等多久再試(匯出用;預設不重試)。雲端找不到、沒有權限就不重試。
-  Future<List<int>?> bytesOf(String id, {List<Duration> waits = const [], void Function()? waiting}) async {
+  /// [patience]:下載時斷線或卡住就等一下再試(匯出用;預設不重試)。雲端找不到、沒有權限就不重試。
+  Future<List<int>?> bytesOf(String id, {Patience? patience, void Function()? waiting}) async {
     // 兩次:剛要讀的時候,正本可能剛好被搬到暫存。
     for (var i = 0; i < 2; i++) {
       try {
@@ -716,7 +723,7 @@ class PhotoService {
     final c = cloud();
     if (c == null) return null;
     Future<List<int>?> fetch() async {
-      final part = await _download(c, id);
+      final part = await _download(c, id, patience: patience, tellWaiting: waiting);
       if (part == null) return null;
       try {
         return await part.readAsBytes();
@@ -725,16 +732,11 @@ class PhotoService {
       }
     }
 
-    for (var tried = 0;; tried++) {
-      try {
-        return await fetch().timeout(loadTimeout);
-      } catch (e) {
-        AppLog.warn('photo.bytes_failed', {'type': e.runtimeType.toString()});
-        final mayRecover = e is TimeoutException || (e is CloudError && const ['network', 'other'].contains(e.kind));
-        if (!mayRecover || tried >= waits.length) return null;
-        waiting?.call();
-        await Future<void>.delayed(waits[tried]);
-      }
+    try {
+      return await (patience == null ? fetch().timeout(loadTimeout) : patience.tryAgain(fetch, waiting: waiting));
+    } catch (e) {
+      AppLog.warn('photo.bytes_failed', {'type': e.runtimeType.toString()});
+      return null;
     }
   }
 

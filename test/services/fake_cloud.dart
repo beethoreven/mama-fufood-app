@@ -124,11 +124,12 @@ class FakeCloud implements CloudStore {
   }
 
   @override
-  Future<CloudFile> uploadLarge(String folderId, String name, File source, String mime, {TransferProgress? progress}) async =>
+  Future<CloudFile> uploadLarge(String folderId, String name, File source, String mime,
+          {TransferProgress? progress, Patience? patience}) async =>
       upload(folderId, name, source.openRead(), await source.length(), mime);
 
   @override
-  Future<void> downloadLarge(String fileId, File target, {TransferProgress? progress}) => downloadToFile(fileId, target);
+  Future<void> downloadLarge(String fileId, File target, {TransferProgress? progress, Patience? patience}) => downloadToFile(fileId, target);
 
   @override
   Future<CloudFile?> metadata(String fileId) async {

@@ -89,6 +89,12 @@ class WorkService : Service() {
                 .build()
         }
 
+        /** 工作做完了,或跟著畫面的引擎一起沒了:不停掉的話,服務會白白讓手機醒著好幾個小時。 */
+        fun stop() {
+            wanted = false
+            here?.stopSelf()
+        }
+
         fun register(context: Context, messenger: BinaryMessenger) {
             MethodChannel(messenger, "tw.com.tutorarthur.mamafufood/work").setMethodCallHandler { call, result ->
                 try {
@@ -100,10 +106,7 @@ class WorkService : Service() {
                         }
                         "update" -> if (here != null) context.getSystemService(NotificationManager::class.java)
                             .notify(ID, notice(context, call.arguments as String))
-                        "stop" -> {
-                            wanted = false
-                            here?.stopSelf()
-                        }
+                        "stop" -> stop()
                         else -> return@setMethodCallHandler result.notImplemented()
                     }
                     result.success(null)

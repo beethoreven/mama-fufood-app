@@ -32,19 +32,25 @@ class CloudFile {
 class CloudError implements Exception {
   const CloudError(this.kind, this.message);
 
-  /// network / unauthorized / not_found / storage_full / other
+  /// network / unavailable / unauthorized / not_found / storage_full / other
   final String kind;
   final String message;
 
   bool get isStorageFull => kind == 'storage_full';
 
+  /// 等一下再試可能就好了:連不上,或雲端一時忙不過來。
+  bool get mayRecover => kind == 'network' || kind == 'unavailable';
+
   @override
   String toString() => message;
 }
 
-/// 雲端硬碟明確拒絕時(再試也不會好),給使用者看的說明。
+/// 雲端硬碟拒絕時,給使用者看的說明。
 CloudError driveRefusal(int? status, String? reason) {
   if (status == 404) return const CloudError('not_found', '雲端硬碟上找不到這個檔案');
+  if ((status ?? 0) >= 500 || const [408, 429].contains(status) || const ['rateLimitExceeded', 'userRateLimitExceeded'].contains(reason)) {
+    return CloudError('unavailable', '雲端硬碟暫時忙不過來（$status），請稍後再試');
+  }
   if (reason == 'storageQuotaExceeded') return const CloudError('storage_full', '你的 Google 雲端硬碟空間不足');
   if (status == 401 || status == 403) return const CloudError('unauthorized', '雲端硬碟的權限不足，請重新登入');
   return CloudError('other', '雲端硬碟回應錯誤（$status）');
@@ -73,9 +79,10 @@ abstract class CloudStore {
   Future<void> downloadToFile(String fileId, File target);
 
   /// 上傳、下載大檔(匯出檔可能有幾百 MB):斷線會等網路恢復,從斷掉的地方接著傳(見 [DriveTransfer])。
-  Future<CloudFile> uploadLarge(String folderId, String name, File source, String mime, {TransferProgress? progress});
+  Future<CloudFile> uploadLarge(String folderId, String name, File source, String mime,
+      {TransferProgress? progress, Patience? patience});
 
-  Future<void> downloadLarge(String fileId, File target, {TransferProgress? progress});
+  Future<void> downloadLarge(String fileId, File target, {TransferProgress? progress, Patience? patience});
 
   /// 這個檔案現在的資料;雲端沒有了就回 null。在垃圾桶裡的也查得到(見 [CloudFile.trashed])。
   Future<CloudFile?> metadata(String fileId);
@@ -261,17 +268,18 @@ class GoogleDriveStore implements CloudStore {
         }
       }, timeout: _transferTimeout);
 
-  DriveTransfer _transfer() =>
-      DriveTransfer(token: () => auth.driveAccessToken(interactive: interactive), dropToken: auth.dropDriveToken);
+  DriveTransfer _transfer(Patience? patience) => DriveTransfer(
+      token: () => auth.driveAccessToken(interactive: interactive), dropToken: auth.dropDriveToken, patience: patience);
 
   @override
-  Future<CloudFile> uploadLarge(String folderId, String name, File source, String mime, {TransferProgress? progress}) async =>
-      _file(drive.File.fromJson(await _transfer()
+  Future<CloudFile> uploadLarge(String folderId, String name, File source, String mime,
+          {TransferProgress? progress, Patience? patience}) async =>
+      _file(drive.File.fromJson(await _transfer(patience)
           .upload(folderId: folderId, name: name, source: source, mime: mime, fields: _fields, progress: progress)));
 
   @override
-  Future<void> downloadLarge(String fileId, File target, {TransferProgress? progress}) =>
-      _transfer().download(fileId, target, progress: progress);
+  Future<void> downloadLarge(String fileId, File target, {TransferProgress? progress, Patience? patience}) =>
+      _transfer(patience).download(fileId, target, progress: progress);
 
   @override
   Future<CloudFile?> metadata(String fileId) async {

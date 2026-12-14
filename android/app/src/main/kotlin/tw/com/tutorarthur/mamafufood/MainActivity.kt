@@ -29,6 +29,11 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        WorkService.stop()
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
     /** 進行中的通知要使用者允許才看得到(不允許的話工作照樣做)。拒絕兩次之後系統就不再問。 */
     private fun askForNotice() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return

@@ -102,6 +102,17 @@ class _Drive {
 }
 
 void main() {
+  test('一直沒有進度：次數試完、時間也到了才放棄；有進度就重新算', () async {
+    const wait = Duration(milliseconds: 1);
+    final p = Patience(waits: [wait, wait * 2], giveUp: const Duration(milliseconds: 60));
+    expect([p.next(), p.next(), p.next()], [wait, wait * 2, wait * 2], reason: '時間還沒到，一直用最後一個');
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(p.next(), isNull);
+    p.progress();
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect([p.next(), p.next(), p.next()], [wait, wait * 2, null], reason: '被暫停很久回來，還是先試過才放棄');
+  });
+
   const chunk = 256 * 1024;
   late Directory tmp;
   late _Drive drive;
@@ -132,7 +143,7 @@ void main() {
         host: drive.host,
         chunk: chunk,
         quiet: quiet,
-        waits: List.filled(tries, const Duration(milliseconds: 5)),
+        patience: Patience(waits: List.filled(tries, const Duration(milliseconds: 5)), giveUp: Duration.zero),
       );
 
   Future<Map<String, Object?>> upload(DriveTransfer t, {TransferProgress? progress}) =>

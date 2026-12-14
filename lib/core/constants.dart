@@ -112,7 +112,7 @@ abstract final class TransferSpec {
   /// 這麼久完全沒有動靜,就當作連線斷了。
   static const quiet = Duration(minutes: 2);
 
-  /// 連線斷掉後每次等多久再試;有進度就重新算,連續這麼多次都沒有進度才放棄(斷網時大約 4 分鐘)。
+  /// 連線斷掉後每次等多久再試,用完就一直用最後一個;有進度就重新算。
   static const waits = [
     Duration(seconds: 1),
     Duration(seconds: 2),
@@ -120,13 +120,10 @@ abstract final class TransferSpec {
     Duration(seconds: 8),
     Duration(seconds: 15),
     Duration(seconds: 30),
-    Duration(seconds: 30),
-    Duration(seconds: 30),
-    Duration(seconds: 30),
-    Duration(seconds: 30),
-    Duration(seconds: 30),
-    Duration(seconds: 30),
   ];
+
+  /// 一直沒有進度,這麼久之後才放棄(而且 [waits] 至少都試過一次)。
+  static const giveUp = Duration(minutes: 10);
 }
 
 abstract final class PhotoSpec {

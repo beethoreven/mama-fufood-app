@@ -6,6 +6,8 @@ import 'package:mama_fufood/data/database.dart';
 import 'package:mama_fufood/data/store.dart';
 import 'package:mama_fufood/domain/record.dart';
 import 'package:mama_fufood/services/api_client.dart';
+import 'package:mama_fufood/services/cache_leftovers.dart';
+import 'package:mama_fufood/services/drive_transfer.dart';
 import 'package:mama_fufood/services/export_service.dart';
 import 'package:mama_fufood/services/import_service.dart';
 import 'package:mama_fufood/services/photo_service.dart';
@@ -115,7 +117,28 @@ void main() {
     });
 
     ExportService exporter() => ExportService(
-        store: store, photos: photos, appVersion: () => '3.1.0', photoWaits: List.filled(3, const Duration(milliseconds: 1)));
+        store: store, photos: photos, appVersion: () => '3.1.0', 
+        patience: () => Patience(waits: List.filled(3, const Duration(milliseconds: 1)), giveUp: Duration.zero));
+
+    /// 匯出的工作資料夾還在的。
+    List<String> left() => [
+          for (final e in root.listSync(recursive: true))
+            if (e.uri.pathSegments.any((s) => s.startsWith(CacheLeftovers.exportPrefix))) e.path,
+        ];
+
+    test('中途失敗：暫存的工作檔都清掉', () async {
+      cloud.brokenDownloads = 99;
+      await expectLater(exporter().run(cloud), throwsA(isA<ExportProblem>()));
+      expect(left(), isEmpty, reason: '下載照片時失敗');
+
+      cloud.brokenDownloads = 0;
+      cloud.full = true;
+      var worked = false;
+      await expectLater(
+          exporter().run(cloud, progress: (_) => worked = worked || left().any((f) => f.endsWith('out.mff'))), throwsA(isA<ExportProblem>()));
+      expect(worked, isTrue, reason: '上傳前工作檔真的在');
+      expect(left(), isEmpty, reason: '上傳時失敗');
+    });
 
     test('下載時斷線：等恢復後接著做，匯出成功', () async {
       cloud.brokenDownloads = 2;
