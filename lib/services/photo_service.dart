@@ -20,6 +20,7 @@ import '../data/store.dart';
 import 'auth_service.dart';
 import 'cache_leftovers.dart';
 import 'drive_store.dart';
+import 'long_work.dart';
 
 /// 編輯中的照片:已經存在的(只有編號),或剛選的(暫存檔,還沒存進紀錄)。
 class DraftPhoto {
@@ -557,7 +558,16 @@ class PhotoService {
     if (rows.isEmpty) return;
     final folder = await c.folder(folderPath);
     final synced = await recordsSynced();
-    await _each(rows, (row) async {
+    var done = 0;
+    // 很多張(例如剛匯入、剛打開開關)才掛通知;平常存一兩張照片不要打擾。
+    if (rows.length < Limits.manyPhotos) return _each(rows, (row) => _uploadOne(c, folder, synced, row));
+    await LongWork.during('上傳照片', watched: false, (tell) => _each(rows, (row) {
+          tell('上傳照片 ${++done}／${rows.length}');
+          return _uploadOne(c, folder, synced, row);
+        }));
+  }
+
+  Future<void> _uploadOne(CloudStore c, String folder, bool synced, PhotoRow row) async {
       final file = await _localFile(row.id);
       if (!await file.exists()) return;
       final bytes = await file.readAsBytes();
@@ -588,7 +598,6 @@ class PhotoService {
       }
       AppLog.info('photo.uploaded');
       await _freeLocal(row.id, uploaded.md5);
-    });
   }
 
   /// 雲端確定有了,手機上不再保存正本:剛加的、剛看過的轉成暫存(搬過去,不多佔空間),
@@ -801,10 +810,11 @@ class PhotoService {
   ///
   /// 沒有網路:停在這裡,已經下載的留著,下次接著做。手機空間不足:這次下載的刪掉(雲端都還有),
   /// 開關維持開著,不然手機會一直是滿的。兩種都丟例外,[CloudError.message] 可以直接顯示。
-  Future<int> bringAllBack() async {
+  Future<int> bringAllBack({void Function(int done, int total)? progress}) async {
     if (bringingBack.value) throw const CloudError('busy', '正在把照片下載回手機，請稍候');
     bringingBack.value = true;
     final downloaded = <String>[], moved = <String>[];
+    var done = 0;
     final missing = <String>{};
     try {
       await _stillSwitchingOff();
@@ -812,7 +822,9 @@ class PhotoService {
         // 下載的時候可能又同步進來新的紀錄,所以做完再看一次。
         final left = [for (final id in await _elsewhere()) if (!missing.contains(id)) id];
         if (left.isEmpty) break;
+        final total = done + left.length;
         for (final id in left) {
+          progress?.call(++done, total);
           final own = await _localFile(id);
           final cached = await _cachedFile(id);
           if (await cached.exists()) {

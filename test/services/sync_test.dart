@@ -118,7 +118,10 @@ void main() {
 
     final b = Phone(cloud);
     await b.enable();
+    final seen = <(int, int)?>[];
+    b.sync.arriving.addListener(() => seen.add(b.sync.arriving.value));
     await b.sync.syncNow(reason: 'test');
+    expect(seen, [(1, 1), null], reason: '取回的進度');
     final babies = await b.store.babies();
     expect(babies.map((x) => x.name), ['小寶']);
     final records = await b.all(babies.first.seq);

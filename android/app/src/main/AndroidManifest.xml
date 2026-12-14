@@ -5,6 +5,15 @@
     <!-- 意見回饋的「網路類型」。 -->
     <uses-permission
         android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <!-- 匯出、匯入、下載或上傳很多照片時,切到別的 App 也繼續做(WorkService.kt);Android 規定要掛一則通知。 -->
+    <uses-permission
+        android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission
+        android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+    <uses-permission
+        android:name="android.permission.WAKE_LOCK"/>
+    <uses-permission
+        android:name="android.permission.POST_NOTIFICATIONS"/>
     <!-- 選照片用系統的照片挑選器,不要求讀取整個相簿的權限。 -->
     <application
         android:label="媽媽記副食品"
@@ -30,6 +39,10 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <service
+            android:name=".WorkService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"/>
         <meta-data
             android:name="flutterEmbedding"
             android:value="2"/>

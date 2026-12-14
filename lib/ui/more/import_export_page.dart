@@ -9,7 +9,7 @@ import '../../data/store.dart';
 import '../../services/cache_leftovers.dart';
 import '../../services/export_service.dart';
 import '../../services/import_service.dart';
-import '../../services/platform.dart';
+import '../../services/long_work.dart';
 import '../../state/providers.dart';
 import '../flows.dart';
 import '../theme.dart';
@@ -75,7 +75,7 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
         ]),
         if (_exporting) ...[
           const SizedBox(height: 8),
-          Text('照片多的時候會花比較久。請停在 App 裡，不要切到別的 App 或關掉螢幕。網路中斷時會等恢復後自動接著傳。',
+          Text('照片多的時候會花比較久。可以先切到別的 App，會繼續匯出，但不要從最近使用的清單把這個 App 滑掉。網路中斷時會等恢復後自動接著傳。',
               textAlign: TextAlign.center, style: t.bodySmall!.copyWith(color: c.warn)),
         ],
       ],
@@ -92,9 +92,12 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
       _exporting = true;
     });
     try {
-      final result = await ScreenOn.during(() => services.exporter.run(services.interactiveCloud(), progress: (s) {
-            if (mounted) setState(() => _step = s);
-          }));
+      final result = await LongWork.during(
+          '匯出',
+          (tell) => services.exporter.run(services.interactiveCloud(), progress: (s) {
+                tell('匯出：$s');
+                if (mounted) setState(() => _step = s);
+              }));
       if (mounted) setState(() => _step = null);
       if (!mounted) return;
       await showDialog(
@@ -150,7 +153,12 @@ Future<void> importFlow(BuildContext context, WidgetRef ref, void Function(Strin
     await services.importer.checkFile(file);
     if (!context.mounted) return;
     if (!await ensureDrive(context, services, '匯入')) return;
-    final ready = await ScreenOn.during(() => services.importer.prepare(file, services.interactiveCloud(), progress: setStep));
+    final ready = await LongWork.during(
+        '匯入',
+        (tell) => services.importer.prepare(file, services.interactiveCloud(), progress: (s) {
+              tell('匯入：$s');
+              setStep(s);
+            }));
     plan = ready;
     if (!context.mounted) return;
     setStep(null);
@@ -173,7 +181,7 @@ Future<void> importFlow(BuildContext context, WidgetRef ref, void Function(Strin
       replace[m.file.name] = await _askReplace(context, m.file.name);
     }
     setStep('寫入資料');
-    final summary = await ScreenOn.during(() => services.importer.apply(ready, replace));
+    final summary = await LongWork.during('匯入：寫入資料', (_) => services.importer.apply(ready, replace));
     if (!context.mounted) return;
     await showDialog(
       context: context,

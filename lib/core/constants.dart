@@ -17,6 +17,9 @@ abstract final class Limits {
   /// 每筆紀錄最多 3 張照片。
   static const photosPerRecord = 3;
 
+  /// 一次要上傳這麼多張照片以上,就掛「進行中」的通知,切到別的 App 也繼續傳。
+  static const manyPhotos = 10;
+
   /// 月曆的年份範圍(第 7 節)。
   static const yearMin = 2020;
   static const yearMax = 2080;

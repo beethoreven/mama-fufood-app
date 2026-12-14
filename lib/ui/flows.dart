@@ -10,7 +10,7 @@ import '../domain/record.dart';
 import '../services/auth_service.dart';
 import '../services/drive_store.dart';
 import '../services/feedback_service.dart';
-import '../services/platform.dart';
+import '../services/long_work.dart';
 import '../services/services.dart';
 import '../services/sync_engine.dart';
 import '../state/providers.dart';
@@ -107,7 +107,19 @@ Future<void> setRecordSync(BuildContext context, Services services, bool on) asy
   await services.sync.startFresh(services.auth.user!.sub);
   await store.setSetting(Keys.syncRecords, '1');
   AppLog.info('sync.enabled');
-  await services.sync.syncNow(reason: 'enabled');
+  // 第一次打開可能要取回很多紀錄。登入與授權畫面都過了才開始掛通知。
+  await LongWork.during('同步紀錄', (tell) async {
+    void show() {
+      if (services.sync.arriving.value case (final done, final total)) tell('從雲端取回紀錄 $done／$total');
+    }
+
+    services.sync.arriving.addListener(show);
+    try {
+      await services.sync.syncNow(reason: 'enabled');
+    } finally {
+      services.sync.arriving.removeListener(show);
+    }
+  });
 }
 
 /// 打開或關掉「照片存到雲端」。要先打開「紀錄與雲端同步」;關掉之前先把全部照片下載回手機。
@@ -151,7 +163,8 @@ Future<void> _turnPhotosOff(BuildContext context, Services services) async {
             '關閉後，新照片只存在手機上；已經在雲端硬碟的照片會留著。',
         ok: bytes == 0 ? '關閉' : '下載並關閉');
     if (!ok) return;
-    final missing = await ScreenOn.during(services.photos.bringAllBack);
+    final missing = await LongWork.during('把照片下載回手機', (tell) => services.photos.bringAllBack(
+        progress: (done, total) => tell('把照片下載回手機 $done／$total')));
     if (context.mounted) {
       toast(context, missing == 0 ? '已關閉，照片都在手機上了' : '已關閉，照片都在手機上了，只有 $missing 張在雲端硬碟裡找不到');
     }

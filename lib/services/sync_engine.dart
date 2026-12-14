@@ -88,6 +88,9 @@ class SyncEngine extends ChangeNotifier {
 
   SyncState state = SyncState.idle;
 
+  /// 正在從雲端取回手機上沒有的紀錄:(第幾筆, 共幾筆)。
+  final arriving = ValueNotifier<(int, int)?>(null);
+
   /// 測試用:直接設定狀態並通知畫面(真的同步要連雲端硬碟)。
   @visibleForTesting
   void debugSetState(SyncState value) {
@@ -177,6 +180,8 @@ class SyncEngine extends ChangeNotifier {
       await store.setSetting(SyncKeys.lastError, e is CloudError ? e.kind : e.runtimeType.toString());
       AppLog.error('sync.failed', e, st);
       _scheduleRetry();
+    } finally {
+      arriving.value = null;
     }
     notifyListeners();
   }
@@ -374,12 +379,14 @@ class SyncEngine extends ChangeNotifier {
   Future<void> _merge(CloudStore c, Map<String, _RemoteRecord> remote, {required bool first}) async {
     final locals = {for (final r in await _db.select(_db.records).get()) r.id: r};
     final conflicts = <(RecordRow, _RemoteRecord, FeedRecord?)>[];
-    var pulled = 0;
+    var pulled = 0, arrived = 0;
+    final coming = remote.entries.where((e) => !locals.containsKey(e.key) && !e.value.deleted).length;
     for (final entry in remote.entries) {
       final r = entry.value;
       final local = locals[entry.key];
       if (local == null) {
         if (r.deleted) continue; // 在別支手機新增又刪掉的,這支手機沒看過,不用管
+        arriving.value = (++arrived, coming);
         await _writeRemote(await _download(c, r), entry.key, r.updatedAt);
         pulled++;
         continue;

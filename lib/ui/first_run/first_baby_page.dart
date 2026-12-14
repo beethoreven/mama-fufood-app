@@ -73,7 +73,16 @@ class _FirstBabyPageState extends ConsumerState<FirstBabyPage> {
   Future<void> _restore() => _run(() async {
         final services = ref.read(servicesProvider);
         _setStep('從雲端取回資料，請勿關閉 App');
-        await setRecordSync(context, services, true);
+        void show() {
+          if (services.sync.arriving.value case (final done, final total)) _setStep('從雲端取回資料 $done／$total，請勿關閉 App');
+        }
+
+        services.sync.arriving.addListener(show);
+        try {
+          await setRecordSync(context, services, true);
+        } finally {
+          services.sync.arriving.removeListener(show);
+        }
         final on = await services.store.getSetting(Keys.syncRecords) == '1';
         final babies = await services.store.babies();
         AppLog.info('first_run.restore', {'on': on, 'babies': babies.length, 'state': services.sync.state.name});
