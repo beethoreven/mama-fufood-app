@@ -214,7 +214,9 @@ class Services {
 
   /// 正在做、不能開始登出的事:匯出或匯入、同步、正在把照片下載回來(關照片開關)、已經在登出。
   /// 照片開關「關到一半斷網」記下的時間不算:那不是正在做的事,算進去會讓人一整天登不出。
-  Future<bool> busyForSignOut() async =>
+  ///
+  /// 不是非同步:檢查完、到設定 [signingOut] 之間不能有 await,不然兩次登出可能都通過檢查。
+  bool busyForSignOut() =>
       signingOut.value ||
       transfer.step.value != null ||
       sync.state == SyncState.syncing ||
@@ -240,9 +242,13 @@ class Services {
   }
 
   /// 握住同步與照片:正在跑的一輪做完,之後不再開始(回到前景、重試計時器都一樣),直到 [releaseCloud]。
+  ///
+  /// 兩個都先握住、再一起等:各自的 hold() 在第一個 await 之前就設好「握住」,所以呼叫的那一刻兩邊都不會
+  /// 再開始新的一輪;不能等同步做完才握住照片(那段時間照片還能開始一輪)。
   Future<void> holdCloud() async {
-    await sync.hold();
-    await photos.hold();
+    final syncHeld = sync.hold(), photosHeld = photos.hold();
+    await syncHeld;
+    await photosHeld;
   }
 
   void releaseCloud() {
@@ -279,6 +285,9 @@ class Services {
     await _signOutForClearing();
     await _clearLocal();
   }
+
+  /// 清除沒做完(上次中途被關掉,或清除失敗):在「還在清除」的畫面按重試。失敗就丟例外,畫面照樣擋住。
+  Future<void> retryClearing() => finishClearing();
 
   /// 上次的清除沒做完(中途被關掉):先確定已經登出、同步已經關掉,再接著清。
   Future<void> finishClearing() async {

@@ -151,6 +151,12 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
     final babies = babiesAsync.value!;
     AppLog.babyNames = [for (final b in babies) b.name];
 
+    // 0. 主動登出的清除沒做完(上次中途被關掉、或清除失敗):整個 App 擋住,只能重試。
+    //    不然登出狀態下還能看、還能新增前一個帳號的紀錄,下次清除時沒說一聲就一起刪掉。
+    //    正在登出的流程自己會擋畫面(清完才放開),這時不換成這一頁。
+    if (settings.raw[Keys.clearing] != null && !services.signingOut.value) {
+      return _ClearingBlockedPage(services: services);
+    }
     // 1. 資料運用原則(第一次開啟,或條款、政策改版後)。
     if (settings.policyAck != _policyVersion) {
       return PrinciplesPage(
@@ -341,6 +347,63 @@ class _ForceUpdatePageState extends ConsumerState<_ForceUpdatePage> {
             ]),
             ),
           )),
+        ),
+      ),
+    );
+  }
+}
+
+/// 主動登出時的清除沒做完:擋住整個 App,只能按「重試」。
+class _ClearingBlockedPage extends StatefulWidget {
+  const _ClearingBlockedPage({required this.services});
+
+  final Services services;
+
+  @override
+  State<_ClearingBlockedPage> createState() => _ClearingBlockedPageState();
+}
+
+class _ClearingBlockedPageState extends State<_ClearingBlockedPage> {
+  bool _trying = false;
+
+  Future<void> _retry() async {
+    setState(() => _trying = true);
+    try {
+      await widget.services.retryClearing();
+    } catch (e, st) {
+      AppLog.error('auth.clear_retry_failed', e, st);
+      if (mounted) toast(context, '還是沒有刪完，請稍後再試；一直不行的話，請重新開啟 App');
+    } finally {
+      if (mounted) setState(() => _trying = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
+    return PopScope(
+      canPop: false,
+      child: Scaffold(
+        body: SafeArea(
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('這支手機上的資料還在清除中', style: t.titleLarge),
+                const SizedBox(height: 12),
+                Text('上次登出時，手機上的資料沒有刪完（雲端硬碟裡的不受影響）。刪完之前不能使用 App，請按「重試」。',
+                    style: t.bodyLarge),
+                const SizedBox(height: 24),
+                FilledButton.icon(
+                  onPressed: _trying ? null : _retry,
+                  icon: _trying
+                      ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.refresh_rounded),
+                  label: const Text('重試'),
+                ),
+              ]),
+            ),
+          ),
         ),
       ),
     );

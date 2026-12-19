@@ -81,7 +81,7 @@ Future<bool> signOutFlow(BuildContext context, Services services,
   if (everywhere) {
     // 後端已經撤銷了這個帳號的通行證:這支手機一定要登出。正在做的事就等它做完。
     await _blocking(context, '正在等匯出、匯入或同步做完…', services.waitUntilIdle);
-  } else if (await services.busyForSignOut()) {
+  } else if (services.busyForSignOut()) {
     if (context.mounted) toast(context, '正在匯出、匯入、同步或登出，請等它完成再登出');
     return false;
   }
@@ -247,7 +247,7 @@ Future<bool> signOutEverywhere(BuildContext context, Services services, {VoidCal
       ok: '登出所有裝置');
   if (!ok || !context.mounted) return false;
   // 撤銷之前先看:撤銷之後就一定要登出。撤銷的這段時間也算在登出:不能開始新的匯入、匯出。
-  if (await services.busyForSignOut()) {
+  if (services.busyForSignOut()) {
     if (context.mounted) toast(context, '正在匯出、匯入、同步或登出，請等它完成再登出');
     return false;
   }

@@ -347,6 +347,33 @@ void main() {
     s.releaseCloud();
   });
 
+  test('握住同步時，照片也立刻握住：等同步那一輪做完的這段時間，照片不能開始新的一輪', () async {
+    final (s, _) = await syncedPhone();
+    // 一張新照片在等上傳:照片沒握住的話,下一輪一定會碰雲端。
+    final baby = (await s.store.babies()).single;
+    final photo = newId();
+    final r = await addRecord(s.store, babySeq: baby.seq, note: '新照片', photoIds: [photo]);
+    await s.photos.importPhoto(photo, r.id, [7, 7]);
+    final go = Completer<void>(), stuck = Completer<void>();
+    cloud.beforeRead = (name) async {
+      if (!stuck.isCompleted) stuck.complete();
+      await go.future;
+    };
+    // 讓這一輪一定會去讀雲端的檔案(寶寶清單)。
+    final round = s.sync.syncNow(reason: 'test');
+    await stuck.future;
+    final holding = s.holdCloud();
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    final ops = cloud.ops;
+    await s.photos.processCloud();
+    expect(cloud.ops, ops, reason: '同步還在等的時候,照片已經握住了');
+    cloud.beforeRead = null;
+    go.complete();
+    await round;
+    await holding;
+    s.releaseCloud();
+  });
+
   test('正在清除（或上次沒清完）時不能登入；登出的流程進行中也不能', () async {
     final (s, _) = await syncedPhone();
     s.signingOut.value = true;
@@ -359,9 +386,9 @@ void main() {
   test('照片開關關到一半（斷網停下來）記下的時間，不算正在忙：可以登出', () async {
     final (s, _) = await syncedPhone();
     await s.store.setSetting(Keys.photosSwitchingOff, '${DateTime.now().millisecondsSinceEpoch}');
-    expect(await s.busyForSignOut(), isFalse);
+    expect(s.busyForSignOut(), isFalse);
     s.photos.bringingBack.value = true;
-    expect(await s.busyForSignOut(), isTrue, reason: '真的正在下載回來才算');
+    expect(s.busyForSignOut(), isTrue, reason: '真的正在下載回來才算');
     s.photos.bringingBack.value = false;
   });
 
