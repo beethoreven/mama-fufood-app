@@ -62,30 +62,42 @@ Future<bool> signOutFlow(BuildContext context, Services services,
   final store = services.store;
   // 先拿好:清完之後回到第一次開啟的畫面,這一頁已經不在了,結果要顯示在那時看得到的畫面上。
   final messenger = ScaffoldMessenger.maybeOf(context);
-  if (await services.busyForSignOut()) {
-    if (context.mounted) toast(context, '正在匯出、匯入或同步，請等它完成再登出');
-    return false;
-  }
-  if (!context.mounted) return false;
+  void say(String text, {int seconds = 5}) => messenger
+    ?..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(text), duration: Duration(seconds: seconds)));
   if (expired) {
-    final ok = await confirm(context,
-        title: '要登出嗎？', message: '登入已過期，這次登出不會刪除手機上的資料；要刪除，請先重新登入再登出。', ok: '登出');
+    // 只登出、不刪:同步、關照片開關都不擋;正在匯出或匯入(要用雲端硬碟的權限)才等它做完。
+    if (services.transfer.step.value != null || services.signingOut.value) {
+      toast(context, '正在匯出、匯入或登出，請等它完成再登出');
+      return false;
+    }
+    final ok = await confirm(context, title: '要登出嗎？', message: _expiredKeeps, ok: '登出');
     if (!ok) return false;
     await services.auth.signOut();
     AppLog.info('auth.signed_out_kept');
-    if (context.mounted) toast(context, '已登出，手機上的資料保留著');
+    say('已登出，手機上的資料保留著', seconds: 3);
     return false;
   }
-  var recordsOn = await store.getSetting(Keys.syncRecords) == '1';
-  if (recordsOn) {
-    if (!context.mounted) return false;
-    await _whileChecking(context, services.syncBeforeSignOut);
-    // 同步時遇到衝突、選了「關閉雲端同步記錄」:當成同步沒開。
-    recordsOn = await store.getSetting(Keys.syncRecords) == '1';
+  if (everywhere) {
+    // 後端已經撤銷了這個帳號的通行證:這支手機一定要登出。正在做的事就等它做完。
+    await _blocking(context, '正在等匯出、匯入或同步做完…', services.waitUntilIdle);
+  } else if (await services.busyForSignOut()) {
+    if (context.mounted) toast(context, '正在匯出、匯入、同步或登出，請等它完成再登出');
+    return false;
   }
-  await services.holdCloud();
-  var clearing = false;
+  if (!context.mounted) return false;
+  services.signingOut.value = true;
+  var held = false, clearing = false;
   try {
+    var recordsOn = await store.getSetting(Keys.syncRecords) == '1';
+    if (recordsOn) {
+      if (!context.mounted) return false;
+      await _blocking(context, '正在確認資料都已存到雲端…', services.syncBeforeSignOut);
+      // 同步時遇到衝突、選了「關閉雲端同步記錄」:當成同步沒開。
+      recordsOn = await store.getSetting(Keys.syncRecords) == '1';
+    }
+    await services.holdCloud();
+    held = true;
     if (!context.mounted) return false;
     final bool go;
     if (recordsOn) {
@@ -104,43 +116,55 @@ Future<bool> signOutFlow(BuildContext context, Services services,
       go = choice == 'delete';
     }
     if (!go) return false;
-    clearing = true;
-    try {
-      await services.signOutAndClear();
-    } catch (e, st) {
-      // 已經登出、同步已經停住;沒清完的下次開 App 接著清(Services.finishClearing)。
-      AppLog.error('auth.clear_failed', e, st);
-      messenger
-        ?..hideCurrentSnackBar()
-        ..showSnackBar(const SnackBar(content: Text('已登出，但手機上的資料還沒刪完；下次開啟 App 時會接著刪除。')));
-      return true;
+    // 確認框開著的時候,登入可能過期了、通行證可能被撤銷了(不是這次「登出所有裝置」撤銷的),或是被要求
+    // 強制更新:這些都不是使用者要的刪除,改成只登出、不刪。
+    if ((!everywhere && services.auth.state != AuthState.signedIn) || await services.check.forceUpdate() != null) {
+      await services.auth.signOut();
+      AppLog.info('auth.signed_out_kept', {'late': true});
+      say(_expiredKeeps, seconds: 8);
+      return false;
     }
-    messenger
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(
-          content: Text(everywhere ? '已登出所有裝置，這支手機上的資料已刪除' : '已登出，這支手機上的資料已刪除'),
-          duration: const Duration(seconds: 5)));
+    clearing = true;
+    if (!context.mounted) return false;
+    var failed = false;
+    await _blocking(context, '正在登出並刪除手機上的資料…', () async {
+      try {
+        await services.signOutAndClear();
+      } catch (e, st) {
+        // 已經登出、同步已經停住;沒清完的下次開 App 接著清(Services.finishClearing)。
+        AppLog.error('auth.clear_failed', e, st);
+        failed = true;
+      }
+    });
+    say(failed
+        ? '已登出，但手機上的資料還沒刪完；下次開啟 App 時會接著刪除。'
+        : everywhere
+            ? '已登出所有裝置，這支手機上的資料已刪除'
+            : '已登出，這支手機上的資料已刪除');
     return true;
   } finally {
     // 清除開始之後不放開:清完會自己放開;中途出錯的話留著,下次開 App 接著清。
-    if (!clearing) services.releaseCloud();
+    if (held && !clearing) services.releaseCloud();
+    services.signingOut.value = false;
   }
 }
 
-/// 同步與等照片傳完的這段時間:擋住畫面並說明在做什麼。
-Future<void> _whileChecking(BuildContext context, Future<void> Function() work) async {
+const _expiredKeeps = '登入已過期，這次登出不會刪除手機上的資料；要刪除，請先重新登入再登出。';
+
+/// [work] 做的這段時間:擋住畫面並說明在做什麼。
+Future<void> _blocking(BuildContext context, String text, Future<void> Function() work) async {
   final nav = Navigator.of(context, rootNavigator: true);
   // 關的時候只關這一個(中間可能跳出別的對話框,例如同步衝突)。
   final route = DialogRoute<void>(
     context: context,
     barrierDismissible: false,
-    builder: (ctx) => const PopScope(
+    builder: (ctx) => PopScope(
       canPop: false,
       child: AlertDialog(
         content: Row(children: [
-          SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
-          SizedBox(width: 16),
-          Expanded(child: Text('正在確認資料都已存到雲端…')),
+          const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+          const SizedBox(width: 16),
+          Expanded(child: Text(text)),
         ]),
       ),
     ),
@@ -219,8 +243,9 @@ Future<bool> signOutEverywhere(BuildContext context, Services services, {VoidCal
           '在那一步取消的話，資料留在這支手機上，但要重新登入。',
       ok: '登出所有裝置');
   if (!ok || !context.mounted) return false;
+  // 撤銷之前先看:撤銷之後就一定要登出。
   if (await services.busyForSignOut()) {
-    if (context.mounted) toast(context, '正在匯出、匯入或同步，請等它完成再登出');
+    if (context.mounted) toast(context, '正在匯出、匯入、同步或登出，請等它完成再登出');
     return false;
   }
   try {
@@ -244,6 +269,7 @@ String signInMessage(Object e) {
     final owner = e.ownerEmail;
     return '這支手機上的資料屬於${owner == null ? '另一個 Google 帳號' : ' $owner'}。要換帳號，請先用原本的帳號登入，再登出。';
   }
+  if (e is SignInBlocked) return '正在登出，請等它完成再登入';
   if (e is SessionRefused && e.code == SessionRefused.signedOutEverywhere) {
     return '這個帳號剛登出所有裝置，這次拿到的是之前的登入資料。請再按一次登入；還是不行的話，請過幾分鐘再試。';
   }

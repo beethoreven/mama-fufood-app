@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -34,12 +35,13 @@ void main() {
   late ErrorLog errors;
   late FakeCloud cloud;
   late PathProviderPlatform paths;
+  late _GatedPaths gated;
 
   setUp(() {
     root = Directory.systemTemp.createTempSync('mff_signout_');
     pass = Directory('${root.path}/pass')..createSync();
     paths = PathProviderPlatform.instance;
-    PathProviderPlatform.instance = TempPaths(root.path);
+    PathProviderPlatform.instance = gated = _GatedPaths(root.path);
     sent = [];
     answer = () => http.Response(jsonEncode({'status': 'ok'}), 200, headers: {'content-type': 'application/json'});
     GoogleSignInPlatform.instance = _QuietGoogle();
@@ -233,6 +235,63 @@ void main() {
     });
   });
 
+  testWidgets('清除進行中：擋住畫面，不顯示第一次開啟的畫面；清完放開才顯示', (tester) async {
+    await run(tester, (services) async {
+      await pick(tester, '登出');
+      await waitFor(tester, find.text('紀錄沒有同步到雲端'));
+      gated.block = Completer<void>(); // 資料庫清完、刪照片檔時卡住
+      await tap(tester, find.text('刪除並登出'));
+      for (var i = 0; i < 100 && await babies(tester, services) > 0; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(await babies(tester, services), 0, reason: '資料庫已經清完');
+      await settle(tester);
+      expect(find.text('從雲端取回'), findsNothing, reason: '同步還握著,這時取回會什麼都拿不到');
+      expect(find.text('正在登出並刪除手機上的資料…'), findsOneWidget);
+      expect(services.signingOut.value, isTrue);
+
+      gated.block!.complete();
+      gated.block = null;
+      await waitFor(tester, find.text('已登出，這支手機上的資料已刪除'));
+      await waitFor(tester, find.text('從雲端取回'));
+      expect(services.signingOut.value, isFalse);
+    });
+  });
+
+  testWidgets('確認框開著的時候登入過期了：改成只登出、不刪，說明原因', (tester) async {
+    await run(tester, (services) async {
+      await pick(tester, '登出');
+      await waitFor(tester, find.text('紀錄沒有同步到雲端'));
+      await tester.runAsync(services.auth.invalidateBackendToken);
+      expect(services.auth.state, AuthState.sessionExpired);
+      await tap(tester, find.text('刪除並登出'));
+      await waitFor(tester, find.text('登入已過期，這次登出不會刪除手機上的資料；要刪除，請先重新登入再登出。'));
+      expect(services.auth.state, AuthState.signedOut);
+      expect(await babies(tester, services), 1);
+      expect(await tester.runAsync(() => services.store.getSetting(Keys.dataOwner)), 'u1');
+    });
+  });
+
+  testWidgets('登出所有裝置：撤銷之後剛好在同步，等它做完再登出，不會留下「已撤銷卻還登入著」', (tester) async {
+    late Services current;
+    answer = () {
+      // 撤銷的這段時間,同步開始跑了一輪;過一下才結束。
+      current.sync.debugSetState(SyncState.syncing);
+      Future<void>.delayed(const Duration(milliseconds: 600), () => current.sync.debugSetState(SyncState.ok));
+      return http.Response(jsonEncode({'status': 'ok'}), 200, headers: {'content-type': 'application/json'});
+    };
+    await run(tester, (services) async {
+      current = services;
+      await pick(tester, '登出所有裝置');
+      await tap(tester, find.widgetWithText(FilledButton, '登出所有裝置'));
+      await waitFor(tester, find.text('紀錄沒有同步到雲端'));
+      await tap(tester, find.text('刪除並登出'));
+      await waitFor(tester, find.text('已登出所有裝置，這支手機上的資料已刪除'));
+      expect(services.auth.state, AuthState.signedOut);
+    });
+  });
+
   testWidgets('登入已過期時按登出：只登出、不刪，資料的主人不變', (tester) async {
     await run(tester, expired: true, (services) async {
       await pick(tester, '登出', tooltip: '登入已過期，請重新登入');
@@ -282,4 +341,17 @@ class _QuietGoogle extends GoogleSignInPlatform with MockPlatformInterfaceMixin 
 
   @override
   Future<void> disconnect(DisconnectParams params) async {}
+}
+
+/// 刪照片暫存(用到暫存資料夾)的時候可以卡住。
+class _GatedPaths extends TempPaths {
+  _GatedPaths(super.root);
+
+  Completer<void>? block;
+
+  @override
+  Future<String?> getTemporaryPath() async {
+    await block?.future;
+    return super.getTemporaryPath();
+  }
 }

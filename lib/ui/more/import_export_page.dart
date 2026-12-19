@@ -10,7 +10,7 @@ import '../../services/cache_leftovers.dart';
 import '../../services/export_service.dart';
 import '../../services/import_service.dart';
 import '../../services/long_work.dart';
-import '../../services/transfer_step.dart';
+import '../../services/services.dart';
 import '../../state/providers.dart';
 import '../flows.dart';
 import '../theme.dart';
@@ -90,7 +90,7 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
   Future<void> _export() async {
     final services = ref.read(servicesProvider);
     final transfer = services.transfer;
-    if (!_begin(context, transfer, '準備', export: true)) return;
+    if (!_begin(context, services, '準備', export: true)) return;
     // 先拿好:匯出途中離開這一頁,匯出照樣做完,結果要顯示在當時看得到的畫面上。
     final messenger = ScaffoldMessenger.maybeOf(context);
     void say(String text) => messenger
@@ -135,8 +135,13 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
 }
 
 /// 開始匯出或匯入;已經有一件在做(可能是離開這一頁之前開始的)就說明並回傳 false。
-bool _begin(BuildContext context, TransferStep transfer, String label, {bool export = false}) {
-  if (transfer.begin(label, export: export)) return true;
+bool _begin(BuildContext context, Services services, String label, {bool export = false}) {
+  // 正在登出:清除會刪掉這些資料與暫存,不能同時匯出或匯入。
+  if (services.signingOut.value) {
+    toast(context, '正在登出，請等它完成');
+    return false;
+  }
+  if (services.transfer.begin(label, export: export)) return true;
   toast(context, '正在匯出或匯入，請等它完成');
   return false;
 }
@@ -145,7 +150,7 @@ bool _begin(BuildContext context, TransferStep transfer, String label, {bool exp
 Future<void> importFlow(BuildContext context, WidgetRef ref, void Function(String? step) step) async {
   final services = ref.read(servicesProvider);
   final transfer = services.transfer;
-  if (!_begin(context, transfer, '選擇匯出檔')) return;
+  if (!_begin(context, services, '選擇匯出檔')) return;
   // 先拿好:離開這一頁之後匯入還是會做完(紀錄照樣寫進去),那時這一頁的 context 已經不能用,
   // 結果要顯示在當時看得到的畫面上,不然沒有人知道匯入完成了沒有。
   final messenger = ScaffoldMessenger.maybeOf(context);

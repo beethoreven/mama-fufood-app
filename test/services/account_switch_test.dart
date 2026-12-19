@@ -63,9 +63,18 @@ void main() {
     await start(signedIn: 'u1', owner: 'u1', ownerEmail: 'u1@example.com');
     await store.setSetting(Keys.syncRecords, '1');
     await store.setSetting(SyncKeys.account, 'u1');
+    var exchanged = 0;
+    services.auth.exchange = (_) async {
+      exchanged++;
+      return (token: 'mff1.u2', expiresAt: DateTime.now().add(const Duration(days: 100)).millisecondsSinceEpoch ~/ 1000);
+    };
     google.account = 'u2';
     await expectLater(services.auth.signIn(),
         throwsA(isA<AccountNotOwner>().having((e) => e.ownerEmail, 'ownerEmail', 'u1@example.com')));
+    expect(exchanged, 0, reason: '沒有拿 B 的憑證去換通行證');
+    expect(await services.auth.backendToken(), 'mff1.u1', reason: '通行證還是 A 的');
+    expect(await store.getSetting(Keys.dataOwner), 'u1');
+    expect(await store.getSetting(Keys.dataOwnerEmail), 'u1@example.com');
     expect(services.auth.user!.sub, 'u1');
     expect(jsonDecode((await store.getSetting('auth_user'))!)['sub'], 'u1', reason: '記住的還是 A');
     expect(google.signOuts, 1, reason: '下次按登入可以重新選帳號');

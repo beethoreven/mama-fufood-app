@@ -287,14 +287,17 @@ class PhotoService {
       await _markSeen(here);
       return here;
     }
-    final store = cloud();
+    final store = _gatedCloud();
     if (store == null) return null;
+    final generation = _generation;
     File? part;
     try {
       part = await _download(store, id);
       if (part == null) return null;
       // 下載的時候紀錄或照片被刪了:不要讓它又出現。
       if (!(await this.store.photosInUse()).containsKey(id)) return null;
+      // 下載的時候被握住了(登出、清除手機上的資料):前一個帳號的照片不能留在手機上。
+      if (_held || generation != _generation) return null;
       return await part.rename((await _cachedFile(id)).path);
     } catch (e) {
       AppLog.warn('photo.resolve_failed', {'type': e.runtimeType.toString()});
@@ -366,8 +369,18 @@ class PhotoService {
   bool _held = false;
 
   /// 握住:正在跑的一輪(連同接著跑的)與正在下載來看的照片做完,之後不再碰雲端,直到 [release]。
+  /// 雲端:握住之後還沒停下來的工作,下一個雲端操作就失敗(GatedCloud)。
+  CloudStore? _gatedCloud() {
+    final c = cloud();
+    return c == null ? null : GatedCloud(c, () => !_held);
+  }
+
+  /// 每握住一次加一:握住之前開始的下載,做完時看到不一樣就丟掉,不放進暫存。
+  var _generation = 0;
+
   Future<void> hold() async {
     _held = true;
+    _generation++;
     while (_running != null) {
       try {
         await _running;
@@ -417,12 +430,18 @@ class PhotoService {
   /// 使用者按了「現在同步」:馬上和雲端對帳,不管今天對過了沒有;其他條件都一樣。
   Future<void> compareNow() {
     _compareAsked = true;
+    _compareDone = false;
     return processCloud();
   }
 
+  /// 最近一次對帳有沒有確實做完(登出前用:沒做完就不能說照片都在雲端)。出錯、紀錄還沒到齊、
+  /// 資料夾在垃圾桶裡而略過,都算沒做完。
+  bool get compareDone => _compareDone;
+  var _compareDone = false;
+
   Future<void> _cloudRound() async {
     try {
-      final c = cloud();
+      final c = _gatedCloud();
       if (c == null || !await rightAccount()) return;
       await _registerLocalFiles();
       await _deletePending(c);
@@ -604,8 +623,13 @@ class PhotoService {
     if (!await recordsSynced()) return;
     final today = '${TimeRules.taipeiToday()}';
     if (!asked && await store.getSetting(Keys.photosComparedDay) == today) return;
+    _compareDone = false;
     // 一張都沒有在用的時候不比:剛重裝、紀錄還沒回來時,會把雲端的照片全部當成沒人用。
-    if ((await store.photosInUse()).isEmpty) return;
+    // 沒有照片在用,也就沒有照片會只在手機上:算比對完了。
+    if ((await store.photosInUse()).isEmpty) {
+      _compareDone = true;
+      return;
+    }
     // ★ 先列雲端的檔案、再確認紀錄到齊、最後才看哪些在用:列完之後才出現的照片不會被判斷到。
     final live = <String, List<CloudFile>>{}, trashed = <String, CloudFile>{};
     for (final f in await c.listPhotos()) {
@@ -689,6 +713,7 @@ class PhotoService {
     await store.setSetting(Keys.photosComparedDay, today);
     // 對帳做完、沒發現資料夾在垃圾桶裡。
     await store.setSetting(Keys.photosFolderTrashed, null);
+    _compareDone = true;
     AppLog.info('photo.compared', {'cleared': cleared, 'restored': restored, 'again': again, 'missing': missing});
   }
 
@@ -889,7 +914,7 @@ class PhotoService {
         continue;
       }
     }
-    final c = cloud();
+    final c = _gatedCloud();
     if (c == null) return null;
     Future<List<int>?> fetch() async {
       final part = await _download(c, id, patience: patience, tellWaiting: waiting);
@@ -960,7 +985,7 @@ class PhotoService {
       ];
 
   Future<CloudStore> _cloudNow() async {
-    final c = cloud();
+    final c = _gatedCloud();
     if (c == null) throw const CloudError('signed_out', '請先登入存放照片的 Google 帳號');
     if (!await rightAccount()) throw const CloudError('other_account', '目前登入的帳號跟存放照片的帳號不同，請換回原本的帳號');
     return c;

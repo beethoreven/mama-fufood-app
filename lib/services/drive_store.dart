@@ -103,6 +103,68 @@ abstract class CloudStore {
   Future<void> delete(String fileId);
 }
 
+/// 只在 [open] 為 true 時才把操作交給 [inner]:同步、照片被握住(主動登出、清除手機上的資料)之後,
+/// 還在跑、或被逾時放棄卻還沒停下來的那一輪,下一個雲端操作就失敗,不能再讀寫雲端。
+class GatedCloud implements CloudStore {
+  GatedCloud(this.inner, this.open);
+
+  final CloudStore inner;
+  final bool Function() open;
+
+  T _go<T>(T Function() action) {
+    if (!open()) throw const CloudError('held', '正在登出，雲端的操作已經停止');
+    return action();
+  }
+
+  @override
+  Future<List<CloudFile>> listAppData(String namePrefix) => _go(() => inner.listAppData(namePrefix));
+
+  @override
+  Future<Uint8List> readAppData(String fileId) => _go(() => inner.readAppData(fileId));
+
+  @override
+  Future<CloudFile> createAppData(String name, Uint8List bytes, {Map<String, String> props = const {}}) =>
+      _go(() => inner.createAppData(name, bytes, props: props));
+
+  @override
+  Future<CloudFile> updateAppData(String fileId, Uint8List bytes, {Map<String, String> props = const {}}) =>
+      _go(() => inner.updateAppData(fileId, bytes, props: props));
+
+  @override
+  Future<String> folder(List<String> path) => _go(() => inner.folder(path));
+
+  @override
+  Future<CloudFile> upload(String folderId, String name, Stream<List<int>> data, int length, String mime) =>
+      _go(() => inner.upload(folderId, name, data, length, mime));
+
+  @override
+  Future<void> downloadToFile(String fileId, File target) => _go(() => inner.downloadToFile(fileId, target));
+
+  @override
+  Future<CloudFile> uploadLarge(String folderId, String name, File source, String mime,
+          {TransferProgress? progress, Patience? patience}) =>
+      _go(() => inner.uploadLarge(folderId, name, source, mime, progress: progress, patience: patience));
+
+  @override
+  Future<void> downloadLarge(String fileId, File target, {TransferProgress? progress, Patience? patience}) =>
+      _go(() => inner.downloadLarge(fileId, target, progress: progress, patience: patience));
+
+  @override
+  Future<CloudFile?> metadata(String fileId) => _go(() => inner.metadata(fileId));
+
+  @override
+  Future<CloudFile?> findByName(String name) => _go(() => inner.findByName(name));
+
+  @override
+  Future<List<CloudFile>> listPhotos() => _go(() => inner.listPhotos());
+
+  @override
+  Future<void> setTrashed(String fileId, bool trashed) => _go(() => inner.setTrashed(fileId, trashed));
+
+  @override
+  Future<void> delete(String fileId) => _go(() => inner.delete(fileId));
+}
+
 /// 檔案屬性:App 丟進垃圾桶過(見 PhotoService 的對帳)。
 const clearedMark = 'mff_cleared';
 

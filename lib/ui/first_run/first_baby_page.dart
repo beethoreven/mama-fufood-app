@@ -40,6 +40,11 @@ class _FirstBabyPageState extends ConsumerState<FirstBabyPage> {
 
   Future<void> _run(Future<void> Function() task) async {
     final services = ref.read(servicesProvider);
+    // 正在登出、清除:同步還被握住,從雲端取回會什麼都拿不到;匯入也會被清掉。
+    if (services.signingOut.value) {
+      toast(context, '正在登出，請等它完成');
+      return;
+    }
     setState(() => _running = true);
     widget.onBusy(true);
     try {

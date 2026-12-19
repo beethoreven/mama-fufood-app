@@ -137,8 +137,23 @@ class SyncEngine extends ChangeNotifier {
   /// 本機有修改時呼叫:稍等一下再同步(連續修改只同步一次)。
   void requestSoon() {
     _soon?.cancel();
-    _soon = Timer(const Duration(seconds: 8), () => unawaited(syncNow(reason: 'local_change')));
+    _soon = Timer(soonDelay, () => unawaited(syncNow(reason: 'local_change')));
   }
+
+  /// [requestSoon] 等多久;測試會改短。
+  @visibleForTesting
+  Duration soonDelay = const Duration(seconds: 8);
+
+  /// 一輪同步最多等多久;測試會改短。
+  @visibleForTesting
+  Duration roundTimeout = const Duration(minutes: 10);
+
+  /// 測試用:忘掉上次同步的時間([onForeground] 一分鐘內不重複)。
+  @visibleForTesting
+  void debugForgetLastAttempt() => _lastAttempt = null;
+
+  /// 還在跑的每一輪,包括逾時被放棄、其實還沒停下來的([hold] 要等它們)。
+  final _rounds = <Future<void>>{};
 
   /// 第一次開啟同步(或換帳號、匯入之後重新打開):走「第一次同步」的流程。
   Future<void> startFresh(String accountSub) async {
@@ -162,6 +177,13 @@ class SyncEngine extends ChangeNotifier {
     if (running != null) {
       try {
         await running;
+      } catch (_) {}
+    }
+    // 逾時被放棄的那一輪不會自己停:它手上的雲端已經關上(GatedCloud),下一個雲端操作就失敗;
+    // 等它真的結束,它寫進手機的東西才會在清除之前寫完。
+    for (final r in [..._rounds]) {
+      try {
+        await r;
       } catch (_) {}
     }
     // 做完的那一輪可能排了重試。
@@ -202,12 +224,13 @@ class SyncEngine extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    final c = cloud();
-    if (c == null) {
+    final raw = cloud();
+    if (raw == null) {
       state = SyncState.idle;
       notifyListeners();
       return;
     }
+    final c = GatedCloud(raw, () => !_held);
     _lastAttempt = DateTime.now();
     state = SyncState.syncing;
     notifyListeners();
@@ -216,7 +239,11 @@ class SyncEngine extends ChangeNotifier {
       // 一輪同步最多 10 分鐘;每個雲端硬碟操作本身也有上限(drive_store.dart)。
       var done = false;
       for (var round = 0; round < _roundsMost && !done; round++) {
-        done = await _round(c).timeout(const Duration(minutes: 10));
+        final r = _round(c);
+        final tracked = r.then((_) {}, onError: (Object _) {});
+        _rounds.add(tracked);
+        unawaited(tracked.whenComplete(() => _rounds.remove(tracked)));
+        done = await r.timeout(roundTimeout);
       }
       if (!done) {
         // ★ 雲端一直在變(別支手機一直在寫,或某個檔案每次讀都像被改過):連續幾輪都沒做完就先停,

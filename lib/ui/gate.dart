@@ -36,10 +36,18 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
   bool _startedForeground = false;
   bool _noticeShown = false;
 
+  /// 主動登出開始、結束時重畫(清除期間不顯示第一次開啟的畫面)。
+  late final ValueNotifier<bool> _signingOut = ref.read(servicesProvider).signingOut;
+
+  void _signingOutChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _signingOut.addListener(_signingOutChanged);
     rootBundle.loadString('assets/texts/policy_version.txt').then((v) {
       if (mounted) setState(() => _policyVersion = v.trim());
     });
@@ -47,6 +55,7 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _signingOut.removeListener(_signingOutChanged);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -150,6 +159,19 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
       );
     }
     // 2. 沒有任何寶寶:新增寶寶、從匯出檔匯入、從雲端取回,三選一(匯入或取回進行中也留在這一頁)。
+    // 主動登出、正在清除手機上的資料:清完、放開同步之前不顯示第一次開啟的畫面(那時從雲端取回會拿不到)。
+    if (babies.isEmpty && services.signingOut.value) {
+      return Scaffold(
+        backgroundColor: c.bg,
+        body: const Center(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            CircularProgressIndicator(),
+            SizedBox(height: 16),
+            Text('正在登出…'),
+          ]),
+        ),
+      );
+    }
     if (babies.isEmpty || _firstRunBusy) {
       return FirstBabyPage(
         navigatorKey: widget.navigatorKey,

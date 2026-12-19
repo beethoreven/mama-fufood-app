@@ -48,6 +48,14 @@ class AccountNotOwner implements Exception {
   String toString() => '這支手機上的資料屬於${ownerEmail == null ? '另一個 Google 帳號' : ' $ownerEmail'}';
 }
 
+/// 正在登出、清除手機上的資料:這段時間不能登入(Services._checkAccount)。
+class SignInBlocked implements Exception {
+  const SignInBlocked();
+
+  @override
+  String toString() => '正在登出，請等它完成再登入';
+}
+
 class SessionRefused extends NotSignedIn {
   const SessionRefused([this.code]);
 
@@ -186,9 +194,21 @@ class AuthService extends ChangeNotifier {
     } catch (e, st) {
       AppLog.error('auth.restore_failed', e, st);
     }
-    if (!_googleConfigured) return;
+    await _initGoogle();
+  }
+
+  /// Google 登入套件準備好了沒有。開 App 時沒準備好(例如卡住超過時間),按登入時再試一次。
+  bool _googleReady = false;
+
+  /// 準備 Google 登入最多等多久:開 App 時在第一個畫面之前做,卡住的話 App 就停在啟動畫面。測試會改短。
+  @visibleForTesting
+  static Duration initTimeout = const Duration(seconds: 10);
+
+  Future<void> _initGoogle() async {
+    if (!_googleConfigured || _googleReady) return;
     try {
-      await _signIn.initialize(serverClientId: Env.webClientId);
+      await _signIn.initialize(serverClientId: Env.webClientId).timeout(initTimeout);
+      _googleReady = true;
     } catch (e, st) {
       AppLog.error('auth.init_failed', e, st);
     }
@@ -219,10 +239,14 @@ class AuthService extends ChangeNotifier {
   Future<SignedInUser> signIn() async {
     if (!_googleConfigured) throw StateError('這個版本還沒設定 Google 登入');
     await init();
+    await _initGoogle();
     final account = await _signIn.authenticate();
     final user = SignedInUser(sub: account.id, email: account.email, name: account.displayName, photoUrl: account.photoUrl);
     try {
       await checkAccount?.call(user);
+    } on SignInBlocked {
+      AppLog.warn('auth.blocked_while_signing_out');
+      rethrow;
     } on AccountNotOwner {
       AppLog.warn('auth.not_owner');
       try {

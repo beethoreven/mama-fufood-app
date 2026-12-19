@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:drift/drift.dart' show TableUpdateQuery, UpdateKind;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
@@ -207,17 +208,190 @@ void main() {
 
   test('握住之後，同步與照片都不開始新的一輪（回到前景、本機修改、重試、手動都一樣）', () async {
     final (s, _) = await syncedPhone();
+    s.sync.soonDelay = const Duration(milliseconds: 10);
+    // 這些觸發沒有握住的話一定會跑(先證明):
+    s.sync.debugForgetLastAttempt();
+    var ops = cloud.ops;
+    s.sync.onForeground();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(cloud.ops, greaterThan(ops), reason: '回到前景會同步');
+    ops = cloud.ops;
+    s.sync.requestSoon();
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(cloud.ops, greaterThan(ops), reason: '本機修改會稍後同步');
+
     await s.holdCloud();
-    final ops = cloud.ops;
+    ops = cloud.ops;
+    s.sync.debugForgetLastAttempt();
     s.sync.onForeground();
     s.sync.requestSoon();
+    await Future<void>.delayed(const Duration(milliseconds: 80));
     await s.sync.syncNow(reason: 'test');
     await s.photos.processCloud();
     await s.photos.compareNow();
-    expect(cloud.ops, ops);
+    expect(cloud.ops, ops, reason: '握住擋下的');
     s.releaseCloud();
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(cloud.ops, greaterThan(ops), reason: '取消登出就放開,補排的「稍後同步」照樣跑');
+  });
+
+  test('清除進行中真的去觸發同步與照片：先登出、後刪除，雲端一個都沒碰（就算沒登入也拿得到雲端）', () async {
+    final (s, _) = await syncedPhone();
+    s.debugCloudEvenSignedOut = true; // 證明是握住擋下的,不是靠登出後拿不到雲端
+    s.sync.soonDelay = Duration.zero;
+    final before = cloud.snapshot();
+    final ops = cloud.ops;
+    final events = <String>[];
+    final db = s.store.db;
+    final watch = db.tableUpdates(TableUpdateQuery.onTable(db.records, limitUpdateKind: UpdateKind.delete)).listen((_) {
+      events.add(s.auth.signedIn ? 'deleted_signed_in' : 'deleted');
+    });
+    addTearDown(watch.cancel);
+    final dropQueue = s.auth.onSignedOut;
+    s.auth.onSignedOut = () async {
+      events.add('signed_out');
+      // 登出到刪除之間:各種觸發都來一次。
+      s.sync.debugForgetLastAttempt();
+      s.sync.onForeground();
+      s.sync.requestSoon();
+      await s.sync.syncNow(reason: 'test');
+      await s.photos.processCloud();
+      await s.photos.compareNow();
+      await dropQueue?.call();
+    };
+    await s.holdCloud();
+    await s.signOutAndClear();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(events.first, 'signed_out');
+    expect(events, contains('deleted'));
+    expect(events, isNot(contains('deleted_signed_in')));
+    expect(cloud.ops, ops, reason: '清除期間沒有任何雲端操作');
+    expect(cloud.snapshot(), before);
+  });
+
+  test('一輪同步卡在上傳途中時按登出：握住之後它不能再寫雲端，雲端不變', () async {
+    final (s, _) = await syncedPhone();
+    final baby = (await s.store.babies()).single;
+    final rec = (await s.store.watchAll(baby.seq).first).first;
+    await s.store.saveRecord(
+        recordWith(id: rec.id, babySeq: baby.seq, note: '登出前改的', photoIds: rec.photoIds), isNew: false);
+    final before = cloud.snapshot();
+    final atUpload = Completer<void>(), go = Completer<void>();
+    cloud.beforeMetadata = (name) async {
+      if (!name.startsWith(CloudNames.recordPrefix)) return;
+      cloud.beforeMetadata = null;
+      atUpload.complete();
+      await go.future;
+    };
+    final round = s.sync.syncNow(reason: 'test');
+    await atUpload.future;
+    final clearing = () async {
+      await s.holdCloud();
+      await s.signOutAndClear();
+    }();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    go.complete();
+    await round;
+    await clearing;
+    expect(cloud.snapshot(), before, reason: '握住之後的那一次上傳沒有寫進雲端');
+    expect(await s.store.babies(), isEmpty);
+  });
+
+  test('一輪同步超過時間被放棄、卻還沒停：握住要等它，它也不能再寫雲端；清完不會被寫回來', () async {
+    final (s, _) = await syncedPhone();
+    // 另一支手機剛傳了一筆,這支手機的這一輪下載它的時候卡住,超過時間被放棄。
+    final other = await phone();
+    await other.sync.startFresh('u1');
+    await other.store.setSetting(Keys.syncRecords, '1');
+    await other.sync.syncNow(reason: 'test');
+    await addRecord(other.store, babySeq: (await other.store.babies()).single.seq, note: '另一支剛寫的');
+    await other.sync.syncNow(reason: 'test');
+    final before = cloud.snapshot();
+
+    s.sync.roundTimeout = const Duration(milliseconds: 50);
+    final reading = Completer<void>(), go = Completer<void>();
+    cloud.beforeRead = (name) async {
+      if (!name.startsWith(CloudNames.recordPrefix)) return;
+      cloud.beforeRead = null;
+      reading.complete();
+      await go.future;
+    };
     await s.sync.syncNow(reason: 'test');
-    expect(cloud.ops, greaterThan(ops), reason: '取消登出就放開');
+    expect(s.sync.state, SyncState.failed, reason: '超過時間');
+    await reading.future;
+    final clearing = () async {
+      await s.holdCloud();
+      await s.signOutAndClear();
+    }();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    go.complete();
+    await clearing;
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final db = s.store.db;
+    expect(await db.select(db.records).get(), isEmpty, reason: '被放棄的那一輪沒有在清完之後把紀錄寫回來');
+    expect(await s.store.babies(), isEmpty);
+    expect(cloud.snapshot(), before, reason: '雲端的寶寶清單沒有被空的清單蓋掉');
+  });
+
+  test('登出前的照片對帳沒有做完（例如列不出雲端的照片）：不能說「全部在雲端」', () async {
+    final (s, _) = await syncedPhone();
+    cloud.failListPhotos = true;
+    await s.syncBeforeSignOut();
+    await s.holdCloud();
+    final here = await s.onlyHere();
+    expect(here.unsure, isTrue);
+    s.releaseCloud();
+  });
+
+  test('正在清除（或上次沒清完）時不能登入；登出的流程進行中也不能', () async {
+    final (s, _) = await syncedPhone();
+    s.signingOut.value = true;
+    await expectLater(s.auth.signIn(), throwsA(isA<SignInBlocked>()));
+    s.signingOut.value = false;
+    await s.store.setSetting(Keys.clearing, '1');
+    await expectLater(s.auth.signIn(), throwsA(isA<SignInBlocked>()));
+  });
+
+  test('照片開關關到一半（斷網停下來）記下的時間，不算正在忙：可以登出', () async {
+    final (s, _) = await syncedPhone();
+    await s.store.setSetting(Keys.photosSwitchingOff, '${DateTime.now().millisecondsSinceEpoch}');
+    expect(await s.busyForSignOut(), isFalse);
+    s.photos.bringingBack.value = true;
+    expect(await s.busyForSignOut(), isTrue, reason: '真的正在下載回來才算');
+    s.photos.bringingBack.value = false;
+  });
+
+  test('開 App 時接著清卻失敗：App 照樣開得起來，同步維持握住、旗標留著、不能登入', () async {
+    final (s, _) = await syncedPhone();
+    final store = s.store;
+    await store.setSetting(Keys.clearing, '1');
+    // 讓清除資料庫一定失敗。
+    await store.db.customStatement("CREATE TRIGGER no_delete BEFORE DELETE ON records BEGIN SELECT RAISE(ABORT, 'no'); END");
+    final reopened = Services.forTest(
+      store: store,
+      diagnostics: Diagnostics(store)..noBackupDir = s.diagnostics.noBackupDir,
+      package: PackageInfo(appName: 'x', packageName: 'x', version: '1.0.0', buildNumber: '1000'),
+      passDir: s.diagnostics.noBackupDir,
+      googleConfigured: true,
+    )..debugCloud = () => cloud;
+    addTearDown(reopened.sync.dispose);
+    await reopened.prepare();
+    expect(await store.getSetting(Keys.clearing), '1');
+    reopened.debugCloudEvenSignedOut = true;
+    final ops = cloud.ops;
+    await reopened.sync.syncNow(reason: 'test');
+    await reopened.photos.processCloud();
+    expect(cloud.ops, ops, reason: '同步維持握住');
+    await expectLater(reopened.auth.signIn(), throwsA(isA<SignInBlocked>()));
+  });
+
+  test('開 App 時 Google 登入套件卡住：不會停在啟動畫面', () async {
+    final hang = _HangingGoogle();
+    GoogleSignInPlatform.instance = hang;
+    AuthService.initTimeout = const Duration(milliseconds: 100);
+    addTearDown(() => AuthService.initTimeout = const Duration(seconds: 10));
+    final s = await phone().timeout(const Duration(seconds: 5));
+    expect(s.auth.state, AuthState.signedIn, reason: '記住的帳號照樣讀回來');
   });
 
   test('按登出時有一輪同步卡在途中：等它做完才清，它寫進來的不會留下', () async {
@@ -343,4 +517,9 @@ class _Google extends GoogleSignInPlatform with MockPlatformInterfaceMixin {
 
   @override
   Future<void> disconnect(DisconnectParams params) async {}
+}
+
+class _HangingGoogle extends _Google {
+  @override
+  Future<void> init(InitParameters params) => Completer<void>().future;
 }

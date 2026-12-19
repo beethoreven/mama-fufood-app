@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show ValueNotifier, visibleForTesting;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
 
@@ -76,7 +76,13 @@ class Services {
   /// 記下資料的主人。
   Future<void> prepare() async {
     await auth.init();
-    await finishClearing();
+    try {
+      await finishClearing();
+    } catch (e, st) {
+      // 不讓 App 開不起來:同步維持握住、旗標留著(這段時間也不能登入),下次開 App 再試。
+      AppLog.error('auth.clear_resume_failed', e, st);
+      await holdCloud();
+    }
     final user = auth.user;
     if (user != null && await store.getSetting(Keys.dataOwner) == null) {
       final synced = await store.getSetting(SyncKeys.account);
@@ -120,7 +126,7 @@ class Services {
     check = DailyCheckService(store: store, auth: auth, api: api, appVersion: () => appVersion);
     photos = PhotoService(
       store,
-      cloud: () => auth.signedIn ? debugCloud?.call() ?? GoogleDriveStore(auth, interactive: false) : null,
+      cloud: _backgroundCloud,
       cloudEnabled: () async => await store.getSetting(Keys.syncPhotos) == '1',
       recordsSynced: () async => await store.getSetting(Keys.syncRecords) == '1',
       rightAccount: () async {
@@ -133,7 +139,7 @@ class Services {
     housekeeping = Housekeeping(photos: photos, diagnostics: diagnostics);
     sync = SyncEngine(
       store: store,
-      cloud: () => auth.signedIn ? debugCloud?.call() ?? GoogleDriveStore(auth, interactive: false) : null,
+      cloud: _backgroundCloud,
       enabled: () async => await store.getSetting(Keys.syncRecords) == '1',
       signedInAs: () => auth.user?.sub,
     );
@@ -164,6 +170,8 @@ class Services {
   /// 不然這支手機上的紀錄會變成另一個帳號的,還會被傳到那個帳號的雲端硬碟。要換帳號,先用原本的帳號
   /// 登入再登出(登出時清掉手機上的資料)。
   Future<void> _checkAccount(SignedInUser chosen) async {
+    // 正在登出、清除(或上次沒清完):清除會刪掉帳號與主人,這時登入的帳號會變成記憶體裡有、手機上沒有。
+    if (signingOut.value || await store.getSetting(Keys.clearing) != null) throw const SignInBlocked();
     final owner = await dataOwner();
     if (owner == null || owner == chosen.sub) return;
     final known = auth.user;
@@ -201,8 +209,23 @@ class Services {
   // ── 主動登出:先登出、讓同步停住,再只清手機上的資料 ─────────────────────
 
   /// 正在做、不能登出的事:匯出或匯入、同步、關掉照片開關(把照片下載回來)。
+  /// 正在主動登出(從確認資料到清完):這段時間匯入、匯出、登入、再一次登出、從雲端取回都不行。
+  final signingOut = ValueNotifier<bool>(false);
+
+  /// 正在做、不能開始登出的事:匯出或匯入、同步、正在把照片下載回來(關照片開關)、已經在登出。
+  /// 照片開關「關到一半斷網」記下的時間不算:那不是正在做的事,算進去會讓人一整天登不出。
   Future<bool> busyForSignOut() async =>
-      transfer.step.value != null || sync.state == SyncState.syncing || await photos.switchingOff();
+      signingOut.value ||
+      transfer.step.value != null ||
+      sync.state == SyncState.syncing ||
+      photos.bringingBack.value;
+
+  /// 等正在做的事做完(登出所有裝置:後端已經撤銷了,這支手機一定要登出)。
+  Future<void> waitUntilIdle() async {
+    while (transfer.step.value != null || sync.state == SyncState.syncing || photos.bringingBack.value) {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+  }
 
   /// 登出前(紀錄同步開著):同步一次,再馬上和雲端對帳照片(不只看手機上的正本:雲端那一份可能被刪了、
   /// 丟進垃圾桶了,手機上只剩暫存)。對帳發現雲端沒有的會改回手機的正本,算進「只在手機上」。
@@ -231,12 +254,17 @@ class Services {
   ///
   /// - [records]:還沒送出的紀錄修改;[babies]:還沒送出的寶寶清單修改。
   /// - [photos]:有紀錄在用、手機上還留著正本的照片(上傳並核對過 MD5 才放掉正本;照片開關沒開時每一張都是)。
-  /// - [unsure]:不能確定雲端有全部:最後一次同步沒有成功、照片資料夾在雲端硬碟的垃圾桶裡。
+  /// - [unsure]:不能確定雲端有全部:最後一次同步沒有成功、照片資料夾在雲端硬碟的垃圾桶裡、
+  ///   最近一次照片對帳沒有做完。
   Future<({int records, int babies, int photos, bool unsure})> onlyHere() async {
     final db = store.db;
     final records = (await (db.select(db.records)..where((r) => r.dirty.equals(true))).get()).length;
     final babies = (await (db.select(db.babies)..where((b) => b.dirty.equals(true))).get()).length;
-    final unsure = sync.state != SyncState.ok || await store.getSetting(Keys.photosFolderTrashed) != null;
+    // 照片:登出前那一次對帳要確實做完(出錯、紀錄沒到齊、被略過都不算),不然手機上只剩暫存、雲端那份
+    // 已經不見的照片會被當成在雲端。
+    final unsure = sync.state != SyncState.ok ||
+        await store.getSetting(Keys.photosFolderTrashed) != null ||
+        !photos.compareDone;
     return (records: records, babies: babies, photos: await photos.ownInUse(), unsure: unsure);
   }
 
@@ -260,14 +288,15 @@ class Services {
     await _clearLocal();
   }
 
+  /// 先關開關、握住同步與照片,再登出:登出之後就不會有任何一輪再開始,而且在登出之前就停住。
   Future<void> _signOutForClearing() async {
     await store.db.transaction(() async {
       await store.setSetting(Keys.syncRecords, '0');
       await store.setSetting(Keys.syncPhotos, '0');
       await store.setSetting(SyncKeys.account, null);
     });
-    await auth.signOut();
     await holdCloud();
+    await auth.signOut();
   }
 
   /// 清除時留下的設定:跟帳號無關、屬於這支手機的(外觀、捲動選單、看過的資料運用原則、每日檢查與
@@ -320,6 +349,16 @@ class Services {
   /// 畫面測試用:按鈕的操作改用這個雲端(假的雲端硬碟)。
   @visibleForTesting
   CloudStore Function()? debugCloud;
+
+  /// 測試用:沒登入也給同步與照片 [debugCloud](證明是握住擋下的,不是靠登出)。
+  @visibleForTesting
+  bool debugCloudEvenSignedOut = false;
+
+  /// 同步與照片用的雲端:沒登入是 null。
+  CloudStore? _backgroundCloud() {
+    if (auth.signedIn) return debugCloud?.call() ?? GoogleDriveStore(auth, interactive: false);
+    return debugCloudEvenSignedOut ? debugCloud?.call() : null;
+  }
 
   /// 開 App、回到前景時:同步、照片上傳、每日檢查、重送意見回饋。都不擋畫面。
   ///
