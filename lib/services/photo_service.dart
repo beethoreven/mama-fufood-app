@@ -362,7 +362,44 @@ class PhotoService {
   /// 刪掉待刪的雲端照片、清掉到期的暫存、上傳待上傳的照片。失敗就留到下次,絕不先刪本機。
   ///
   /// 正在跑的時候又呼叫(剛存了新照片、剛刪了一張):跑完接著再跑一輪,不用等到下次開 App。
+  /// 握住了(主動登出、清除手機上的資料時):不開始新的一輪。
+  bool _held = false;
+
+  /// 握住:正在跑的一輪(連同接著跑的)與正在下載來看的照片做完,之後不再碰雲端,直到 [release]。
+  Future<void> hold() async {
+    _held = true;
+    while (_running != null) {
+      try {
+        await _running;
+      } catch (_) {}
+    }
+    for (final f in [..._resolving.values]) {
+      try {
+        await f;
+      } catch (_) {}
+    }
+  }
+
+  void release() => _held = false;
+
+  /// 有紀錄在用、手機上還留著正本的照片張數(上傳並核對過 MD5 才放掉正本,所以這些都還不能確定雲端有)。
+  Future<int> ownInUse() async {
+    var n = 0;
+    for (final id in (await store.photosInUse()).keys) {
+      if (await (await _localFile(id)).exists()) n++;
+    }
+    return n;
+  }
+
+  /// 主動登出清資料時:手機上的照片(正本與暫存)全部刪掉。只刪手機,不碰雲端。
+  Future<void> deleteAllFiles() async {
+    for (final d in [await _dir('photos'), await _dir('photo_cloud', cache: true)]) {
+      if (await d.exists()) await d.delete(recursive: true);
+    }
+  }
+
   Future<void> processCloud() {
+    if (_held) return Future.value();
     if (_running != null) _again = true;
     return _running ??= () async {
       do {
@@ -942,6 +979,9 @@ class PhotoService {
     };
     return ids.fold<int>(0, (sum, id) => sum + (sizes[id] ?? 0));
   }
+
+  /// 正在關掉照片開關(把照片下載回手機,包含斷網停下來、一天內還會接著做的)。
+  Future<bool> switchingOff() => _switchingOff();
 
   /// 剛剛才在關掉開關(包含斷網停下來的):手機上的正本先都留著,不然下次又要從頭下載。
   Future<bool> _switchingOff() async {

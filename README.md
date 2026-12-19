@@ -55,7 +55,9 @@ App 連到的地方：
 
 ### 登入：Google 的憑證只用一次
 
-Google 的 ID Token 大約一小時就過期，不能當長期憑證。所以登入時 App 把它送到後端的 `/api/v1/session` 換一張我們自己的通行證，之後的請求只帶通行證；後端除了這個端點，不收 Google 的 ID Token。通行證和「登入的是誰」存在手機的資料庫裡，關掉 App 再打開直接讀回來，不靠 Google 的靜默登入判斷有沒有登入（靜默登入會因為我們控制不了的原因失敗，還可能自己跳出選帳號畫面）。
+Google 的 ID Token 大約一小時就過期，不能當長期憑證。所以登入時 App 把它送到後端的 `/api/v1/session` 換一張我們自己的通行證，之後的請求只帶通行證；後端除了這個端點，不收 Google 的 ID Token。「登入的是誰」存在手機的資料庫裡，通行證存在 Android 不備份的資料夾（它是憑證，不能跟著備份到別支手機；從備份還原的手機要按一次登入），關掉 App 再打開直接讀回來，不靠 Google 的靜默登入判斷有沒有登入（靜默登入會因為我們控制不了的原因失敗，還可能自己跳出選帳號畫面）。
+
+手機上的資料只屬於一個 Google 帳號（資料的主人，第一個登入的帳號接手）。用別的帳號登入會被擋下，不然紀錄會變成那個帳號的、還會被傳到它的雲端硬碟；要換帳號，先用原本的帳號登入再登出。主動登出會清掉這支手機上這個帳號的資料：紀錄同步開著時先同步並和雲端對帳，全部在雲端才直接清，有只在手機上的就列出來、預設取消；同步沒開時警告並可以先匯出。順序是先登出、讓同步與照片停住，再只清手機（直接刪資料表與檔案，不走平常的刪除，不碰雲端）；清到一半被關掉，下次開 App 先確定已登出再接著清。登入已過期時登出只登出、不刪。
 
 ### 雲端同步：每筆紀錄一個檔
 
@@ -348,7 +350,9 @@ What the app connects to:
 
 ### Sign-in: Google's Credential Is Used Once
 
-A Google ID Token expires in about an hour and can't serve as a long-lived credential. So at sign-in the app sends it to the backend's `/api/v1/session` and exchanges it for our own pass; every later request carries only the pass, and apart from that endpoint the backend doesn't accept Google ID Tokens. The pass and "who is signed in" are stored in the phone's database and read back when the app is reopened; whether the user is signed in is never decided by Google's silent sign-in (it fails for reasons outside our control and may pop up the account picker on its own).
+A Google ID Token expires in about an hour and can't serve as a long-lived credential. So at sign-in the app sends it to the backend's `/api/v1/session` and exchanges it for our own pass; every later request carries only the pass, and apart from that endpoint the backend doesn't accept Google ID Tokens. "Who is signed in" is stored in the phone's database and the pass in a folder Android doesn't back up (it is a credential and must not follow a backup to another phone; a phone restored from a backup asks to sign in once), and both are read back when the app is reopened; whether the user is signed in is never decided by Google's silent sign-in (it fails for reasons outside our control and may pop up the account picker on its own).
+
+The data on a phone belongs to one Google account (the data owner; the first account to sign in takes it over). Signing in with another account is refused, or the records would become that account's and be uploaded to its Drive; to switch accounts, sign in with the original one and sign out. Signing out clears this account's data from the phone: with record sync on, the app first syncs and compares with the cloud, clears at once only if everything is there, and otherwise lists what is only on the phone with cancel as the default; with sync off it warns and offers to export first. The order is sign out first, hold the sync and photo work, then clear the phone only (tables and files deleted directly, not through the usual deletion, and nothing in the cloud touched); a clearing cut short goes on at the next launch, once signed out. Signing out while the sign-in has expired only signs out and deletes nothing.
 
 ### Cloud Sync: One File per Record
 

@@ -132,6 +132,24 @@ abstract final class AppLog {
     }
   }
 
+  /// 主動登出清資料時:記錄檔全部刪掉。不然下一個帳號送意見回饋時,會帶出前一個帳號最近 7 天的使用記錄。
+  static Future<void> clearAll() async {
+    // 先等還在寫的寫完,不然它會在刪完之後又建出檔案;寫不完(例如檔案系統卡住)也不無限等。
+    try {
+      await _writing.timeout(const Duration(seconds: 5));
+    } on TimeoutException {
+      AppLog.warn('log.clear_waited');
+    }
+    _pending.clear();
+    _lastKey = null;
+    _repeat = 0;
+    final dir = _dir;
+    if (dir == null || !await dir.exists()) return;
+    await for (final e in dir.list()) {
+      if (e is File) await e.delete();
+    }
+  }
+
   /// 最近 7 天的記錄(送意見回饋用)。
   static Future<List<Map<String, Object?>>> recent() async {
     await _writing;

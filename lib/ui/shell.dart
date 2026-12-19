@@ -353,7 +353,19 @@ Future<void> showAccountSheet(BuildContext context, WidgetRef ref, SignedInUser 
   );
   if (!context.mounted) return;
   if (action == 'relogin') return signInFlow(context, ref);
-  if (action == 'logout_all') return signOutEverywhere(context, services);
-  if (action != 'logout') return;
-  await signOutFlow(context, services);
+  final shell = ref.read(shellProvider.notifier);
+  void openExport() => shell.push(SubPage('匯入/匯出', (_) => const ImportExportPage()));
+  final bool cleared;
+  if (action == 'logout_all') {
+    cleared = await signOutEverywhere(context, services, openExport: openExport);
+  } else if (action == 'logout') {
+    // 「登入已過期」照按下去那一刻(選單打開時)的狀態判斷。
+    cleared = await signOutFlow(context, services, expired: expired, openExport: openExport);
+  } else {
+    return;
+  }
+  // 清完回到第一次開啟的畫面(沒有寶寶);開著的子頁面一起關掉。
+  if (cleared) {
+    while (shell.pop()) {}
+  }
 }

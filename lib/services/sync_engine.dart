@@ -150,7 +150,37 @@ class SyncEngine extends ChangeNotifier {
     await store.setSetting(SyncKeys.account, accountSub);
   }
 
+  /// 握住了(主動登出、清除手機上的資料時):不開始新的一輪。
+  bool _held = false;
+
+  /// 握住:正在跑的一輪做完,之後不再開始(回到前景、本機修改、重試計時器都一樣),直到 [release]。
+  Future<void> hold() async {
+    _held = true;
+    _retry?.cancel();
+    _soon?.cancel();
+    final running = _running;
+    if (running != null) {
+      try {
+        await running;
+      } catch (_) {}
+    }
+    // 做完的那一輪可能排了重試。
+    _retry?.cancel();
+    _soon?.cancel();
+  }
+
+  /// 放開([hold])。握住時取消的「稍後同步」補排一次(開關沒開就什麼都不做)。
+  void release() {
+    if (!_held) return;
+    _held = false;
+    requestSoon();
+  }
+
   Future<void> syncNow({required String reason}) {
+    if (_held) {
+      AppLog.info('sync.held', {'reason': reason});
+      return Future.value();
+    }
     final running = _running;
     if (running != null) return running;
     final f = _guarded(reason).whenComplete(() => _running = null);
@@ -816,7 +846,7 @@ class SyncEngine extends ChangeNotifier {
   /// 進入修改前先確認雲端的版本。雲端比較新而且手機上沒有未上傳的修改,
   /// 就先拉回來。回傳 true 表示手機上的內容被更新了。最多等 8 秒,連不上就用手機上的。
   Future<bool> refreshBeforeEdit(String recordId) async {
-    if (!await enabled()) return false;
+    if (_held || !await enabled()) return false;
     final c = cloud();
     if (c == null) return false;
     var late = false;

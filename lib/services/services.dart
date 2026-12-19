@@ -9,6 +9,7 @@ import '../core/log.dart';
 import '../data/database.dart';
 import '../data/store.dart';
 import 'api_client.dart';
+import 'cache_leftovers.dart';
 import 'auth_service.dart';
 import 'daily_check.dart';
 import 'diagnostics.dart';
@@ -67,7 +68,21 @@ class Services {
     );
     services._wire();
     AppLog.info('app.start', {'version': services.appVersion, 'build': services.buildNumber});
+    await services.prepare();
     return services;
+  }
+
+  /// 開 App 時、任何同步開始之前:上次主動登出的清除沒做完就接著做完;舊版升級上來、已經登入的,
+  /// 記下資料的主人。
+  Future<void> prepare() async {
+    await auth.init();
+    await finishClearing();
+    final user = auth.user;
+    if (user != null && await store.getSetting(Keys.dataOwner) == null) {
+      final synced = await store.getSetting(SyncKeys.account);
+      await _setOwner(user.sub, user.email);
+      AppLog.info('auth.owner_adopted', {'same_as_sync': synced == null || synced == user.sub});
+    }
   }
 
   /// 畫面測試用(test/ui/):資料庫由測試給(放在記憶體),沒有登入、不連網。
@@ -101,10 +116,11 @@ class Services {
     // 登出時,這個帳號還沒送出的意見回饋一起丟掉:後端用通行證的 Email 當寄件人,不能留給下一個帳號送。
     auth.onSignedOut = () => FeedbackService.dropQueue(diagnostics.noBackupDir);
     auth.onAccountChosen = _accountChosen;
+    auth.checkAccount = _checkAccount;
     check = DailyCheckService(store: store, auth: auth, api: api, appVersion: () => appVersion);
     photos = PhotoService(
       store,
-      cloud: () => auth.signedIn ? GoogleDriveStore(auth, interactive: false) : null,
+      cloud: () => auth.signedIn ? debugCloud?.call() ?? GoogleDriveStore(auth, interactive: false) : null,
       cloudEnabled: () async => await store.getSetting(Keys.syncPhotos) == '1',
       recordsSynced: () async => await store.getSetting(Keys.syncRecords) == '1',
       rightAccount: () async {
@@ -117,7 +133,7 @@ class Services {
     housekeeping = Housekeeping(photos: photos, diagnostics: diagnostics);
     sync = SyncEngine(
       store: store,
-      cloud: () => auth.signedIn ? GoogleDriveStore(auth, interactive: false) : null,
+      cloud: () => auth.signedIn ? debugCloud?.call() ?? GoogleDriveStore(auth, interactive: false) : null,
       enabled: () async => await store.getSetting(Keys.syncRecords) == '1',
       signedInAs: () => auth.user?.sub,
     );
@@ -136,11 +152,34 @@ class Services {
 
   bool _accountSwitched = false;
 
-  /// 按登入選了帳號([AuthService.onAccountChosen]):和上次同步的帳號不同,就關掉兩個雲端開關,
-  /// 不然會往這個帳號的雲端硬碟同步。照片資料夾在垃圾桶的提示是舊帳號的,也拿掉。
+  /// 資料的主人:記下的,沒有的話是同步綁定的帳號;都沒有是 null(第一個登入的帳號接手)。
+  Future<String?> dataOwner() async => await store.getSetting(Keys.dataOwner) ?? await store.getSetting(SyncKeys.account);
+
+  Future<void> _setOwner(String sub, String email) => store.db.transaction(() async {
+        await store.setSetting(Keys.dataOwner, sub);
+        await store.setSetting(Keys.dataOwnerEmail, email);
+      });
+
+  /// 按登入選了 [chosen]、還沒記住之前([AuthService.checkAccount]):不是資料的主人就不讓登入。
+  /// 不然這支手機上的紀錄會變成另一個帳號的,還會被傳到那個帳號的雲端硬碟。要換帳號,先用原本的帳號
+  /// 登入再登出(登出時清掉手機上的資料)。
+  Future<void> _checkAccount(SignedInUser chosen) async {
+    final owner = await dataOwner();
+    if (owner == null || owner == chosen.sub) return;
+    final known = auth.user;
+    final email = await store.getSetting(Keys.dataOwnerEmail) ?? (known?.sub == owner ? known!.email : null);
+    throw AccountNotOwner(email);
+  }
+
+  /// 按登入選了帳號、記住之後([AuthService.onAccountChosen]):還沒有主人就由這個帳號接手。
+  ///
+  /// 和上次同步的帳號不同時關掉兩個雲端開關:主人以外的帳號已經被 [_checkAccount] 擋下,只剩舊版升級上來、
+  /// 主人和同步綁定的帳號不一樣的手機會走到;照樣不能往這個帳號的雲端硬碟同步。
   Future<void> _accountChosen() async {
     final user = auth.user;
     if (user == null) return;
+    final owner = await store.getSetting(Keys.dataOwner);
+    if (owner == null || owner == user.sub) await _setOwner(user.sub, user.email);
     final synced = await store.getSetting(SyncKeys.account);
     if (synced == null || synced == user.sub) return;
     await store.setSetting(Keys.photosFolderTrashed, null);
@@ -157,6 +196,122 @@ class Services {
     final was = _accountSwitched;
     _accountSwitched = false;
     return was;
+  }
+
+  // ── 主動登出:先登出、讓同步停住,再只清手機上的資料 ─────────────────────
+
+  /// 正在做、不能登出的事:匯出或匯入、同步、關掉照片開關(把照片下載回來)。
+  Future<bool> busyForSignOut() async =>
+      transfer.step.value != null || sync.state == SyncState.syncing || await photos.switchingOff();
+
+  /// 登出前(紀錄同步開著):同步一次,再馬上和雲端對帳照片(不只看手機上的正本:雲端那一份可能被刪了、
+  /// 丟進垃圾桶了,手機上只剩暫存)。對帳發現雲端沒有的會改回手機的正本,算進「只在手機上」。
+  Future<void> syncBeforeSignOut() async {
+    try {
+      await auth.driveAccessToken(interactive: true);
+    } catch (_) {
+      // 拿不到權限:同步不會成功,會算成「不能確定都在雲端」。
+    }
+    await sync.syncNow(reason: 'sign_out');
+    await photos.compareNow();
+  }
+
+  /// 握住同步與照片:正在跑的一輪做完,之後不再開始(回到前景、重試計時器都一樣),直到 [releaseCloud]。
+  Future<void> holdCloud() async {
+    await sync.hold();
+    await photos.hold();
+  }
+
+  void releaseCloud() {
+    sync.release();
+    photos.release();
+  }
+
+  /// 只在這支手機上、雲端還沒有的東西。要在 [holdCloud] 之後算,不然算完又變。
+  ///
+  /// - [records]:還沒送出的紀錄修改;[babies]:還沒送出的寶寶清單修改。
+  /// - [photos]:有紀錄在用、手機上還留著正本的照片(上傳並核對過 MD5 才放掉正本;照片開關沒開時每一張都是)。
+  /// - [unsure]:不能確定雲端有全部:最後一次同步沒有成功、照片資料夾在雲端硬碟的垃圾桶裡。
+  Future<({int records, int babies, int photos, bool unsure})> onlyHere() async {
+    final db = store.db;
+    final records = (await (db.select(db.records)..where((r) => r.dirty.equals(true))).get()).length;
+    final babies = (await (db.select(db.babies)..where((b) => b.dirty.equals(true))).get()).length;
+    final unsure = sync.state != SyncState.ok || await store.getSetting(Keys.photosFolderTrashed) != null;
+    return (records: records, babies: babies, photos: await photos.ownInUse(), unsure: unsure);
+  }
+
+  /// 主動登出並清掉手機上這個帳號的資料。呼叫的人先 [holdCloud]、跟使用者確認過。
+  ///
+  /// ★ 順序不能改:先登出(帳號、通行證、同步開關與綁定的帳號),同步與照片停住,才清。清的時候同步
+  ///   還能跑的話,手機上清空的紀錄會被當成刪除傳上去,對帳也會把雲端的照片當成沒人用丟進垃圾桶。
+  /// ★ 只清手機:直接刪資料表與檔案,不走平常的刪除(那會留下刪除標記、待刪的雲端照片),不碰雲端。
+  Future<void> signOutAndClear() async {
+    await store.setSetting(Keys.clearing, '1');
+    AppLog.info('auth.clearing_started');
+    await _signOutForClearing();
+    await _clearLocal();
+  }
+
+  /// 上次的清除沒做完(中途被關掉):先確定已經登出、同步已經關掉,再接著清。
+  Future<void> finishClearing() async {
+    if (await store.getSetting(Keys.clearing) == null) return;
+    AppLog.warn('auth.clearing_resumed');
+    await _signOutForClearing();
+    await _clearLocal();
+  }
+
+  Future<void> _signOutForClearing() async {
+    await store.db.transaction(() async {
+      await store.setSetting(Keys.syncRecords, '0');
+      await store.setSetting(Keys.syncPhotos, '0');
+      await store.setSetting(SyncKeys.account, null);
+    });
+    await auth.signOut();
+    await holdCloud();
+  }
+
+  /// 清除時留下的設定:跟帳號無關、屬於這支手機的(外觀、捲動選單、看過的資料運用原則、每日檢查與
+  /// 強制更新、當機提示、意見回饋的每日次數)。其他全部清掉(列在這裡以外的,預設當成帳號的)。
+  static final _deviceSettings = {
+    Keys.theme,
+    Keys.weekStart,
+    Keys.policyAck,
+    Keys.pickerApplyMs,
+    Keys.pickerIdleMs,
+    Keys.clearing,
+    ...CheckKeys.all,
+    ...Diagnostics.settingKeys,
+    ...FeedbackService.settingKeys,
+  };
+
+  Future<void> _clearLocal() async {
+    final db = store.db;
+    // 資料庫一次清完(一個交易)。公用資料(食材清單、單位)不是帳號的,留著。
+    await db.transaction(() async {
+      await db.delete(db.records).go();
+      await db.delete(db.babies).go();
+      await db.delete(db.photos).go();
+      await (db.delete(db.settings)..where((s) => s.key.isNotIn(_deviceSettings))).go();
+    });
+    // 檔案:照片(正本與暫存)、選照片與匯出匯入留下的暫存、伺服器時鐘、待送的意見回饋、使用記錄與當機的內容
+    // (意見回饋會附上,不能帶給下一個帳號;通行證在登出時已經刪了)。刪不掉的只記下來,不擋開 App:資料庫已經清空,沒有紀錄在用的照片檔之後的清理也會刪掉。
+    for (final (what, step) in [
+      ('photos', photos.deleteAllFiles),
+      ('cache', const CacheLeftovers().sweep),
+      ('clock', store.forgetServerTime),
+      ('feedback', () => FeedbackService.dropQueue(diagnostics.noBackupDir)),
+      ('crash', diagnostics.clearCrashText),
+      ('logs', AppLog.clearAll),
+    ]) {
+      try {
+        await step();
+      } catch (e) {
+        AppLog.warn('auth.clear_file_failed', {'what': what, 'type': e.runtimeType.toString()});
+      }
+    }
+    await store.setSetting(Keys.clearing, null);
+    releaseCloud();
+    AppLog.info('auth.cleared');
   }
 
   /// 使用者按了按鈕的操作用這個:沒有雲端硬碟權限時會跳出 Google 的授權畫面。

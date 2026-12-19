@@ -54,9 +54,19 @@ class FakeCloud implements CloudStore {
   /// 下載永遠不回應(模擬網路卡住)。
   bool hangDownloads = false;
 
+  /// 一共被呼叫了幾次(任何操作)。
+  int ops = 0;
+
   void _check() {
+    ops++;
     if (offline) throw const CloudError('network', '無法連上 Google 雲端硬碟，請確認網路後再試');
   }
+
+  /// 每個檔案現在的樣子(名稱、內容、屬性、在不在垃圾桶),用來比對前後有沒有被動過。
+  Map<String, String> snapshot() => {
+        for (final e in files.entries)
+          e.key: '${e.value.name}|${crypto.md5.convert(e.value.bytes)}|${e.value.props}|${e.value.trashed}',
+      };
 
   String _id() => 'f${_next++}';
 

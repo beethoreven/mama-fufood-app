@@ -19,6 +19,9 @@ class Diagnostics {
   static const _crashSeenKey = 'crash_seen_at';
   static const _crashPromptKey = 'crash_prompt_at';
 
+  /// 存在設定表裡的(這支手機的當機提示紀錄,不屬於帳號)。
+  static const settingKeys = {_crashSeenKey, _crashPromptKey};
+
   Future<void> init() async {
     noBackupDir = await PlatformInfo.noBackupDir();
     await AppLog.init(noBackupDir);
@@ -36,6 +39,13 @@ class Diagnostics {
       } on FileSystemException catch (e) {
         AppLog.warn('diag.crash_text_kept', {'type': e.runtimeType.toString()});
       }
+    }
+  }
+
+  /// 主動登出清資料時:當機的內容一起刪掉(意見回饋會附上,不能帶給下一個帳號)。
+  Future<void> clearCrashText() async {
+    for (final f in [File(p.join(noBackupDir, 'native_crash.txt')), crashText]) {
+      if (await f.exists()) await f.delete();
     }
   }
 

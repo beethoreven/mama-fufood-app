@@ -37,6 +37,17 @@ class NotSignedIn implements Exception {
 
 /// 後端不收拿去換通行證的 Google ID Token([AuthService.exchange] 收到 401)。[code] 是後端回的原因,
 /// 例如 `signed_out_everywhere`:這個帳號在這張 ID Token 發出之後按了「登出所有裝置」。
+/// 按登入時選的帳號不是這支手機上資料的主人([AuthService.checkAccount]):不讓登入。
+/// [ownerEmail]:主人的 Email(記得的話)。
+class AccountNotOwner implements Exception {
+  const AccountNotOwner(this.ownerEmail);
+
+  final String? ownerEmail;
+
+  @override
+  String toString() => '這支手機上的資料屬於${ownerEmail == null ? '另一個 Google 帳號' : ' $ownerEmail'}';
+}
+
 class SessionRefused extends NotSignedIn {
   const SessionRefused([this.code]);
 
@@ -107,6 +118,10 @@ class AuthService extends ChangeNotifier {
   /// 按登入選好帳號、記住之後,換通行證之前(換不換得到都一樣):換了帳號就要關掉同步。建立服務時接上;
   /// 不靠畫面,畫面可能已經不在了。
   Future<void> Function()? onAccountChosen;
+
+  /// 按登入選好帳號、還沒記住任何東西之前問一次:不是資料的主人就丟 [AccountNotOwner],這次登入不算
+  /// (不記住這個帳號、不換通行證,Google 也登出,下次可以選別的)。建立服務時接上。
+  Future<void> Function(SignedInUser chosen)? checkAccount;
 
   SignedInUser? _user;
   String? _appToken;
@@ -206,6 +221,17 @@ class AuthService extends ChangeNotifier {
     await init();
     final account = await _signIn.authenticate();
     final user = SignedInUser(sub: account.id, email: account.email, name: account.displayName, photoUrl: account.photoUrl);
+    try {
+      await checkAccount?.call(user);
+    } on AccountNotOwner {
+      AppLog.warn('auth.not_owner');
+      try {
+        await _signIn.signOut();
+      } catch (e) {
+        AppLog.warn('auth.signout_failed', {'type': e.runtimeType.toString()});
+      }
+      rethrow;
+    }
     await _storage.write(
         _keyUser, jsonEncode({'sub': user.sub, 'email': user.email, 'name': user.name, 'photo': user.photoUrl}));
     if (_user?.sub != user.sub) await _saveAppToken(null, null);

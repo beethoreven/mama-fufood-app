@@ -46,48 +46,204 @@ Future<void> afterSignIn(BuildContext context, Services services) async {
   unawaited(services.onForeground());
 }
 
-/// 登出:雲端開關開著時,先確認並說明影響;登出後兩個開關維持原設定,顯示「已暫停(未登入)」。
-Future<void> signOutFlow(BuildContext context, Services services) async {
+/// 主動登出(帳號選單的「登出」;[everywhere]:「登出所有裝置」)。登出會清掉手機上這個帳號的資料,
+/// 換別的帳號登入才不會拿到它(Services.signOutAndClear)。所以:
+///
+/// - 匯出、匯入、同步、把照片下載回來正在進行時不能登出。
+/// - [expired](使用者按下去那一刻「登入已過期」):只登出、不刪,資料的主人不變。
+/// - 紀錄同步開著:先同步一次並等照片傳完,再看有沒有只在手機上的東西。全部在雲端才直接確認;
+///   有的話列出數量,預設是取消。
+/// - 紀錄同步沒開:警告會刪掉全部,可以先去匯出。
+/// - 「登出所有裝置」([signOutEverywhere])已經先請後端撤銷了,這裡只負責這支手機。
+///
+/// 回傳 true:已經登出並清掉手機上的資料。
+Future<bool> signOutFlow(BuildContext context, Services services,
+    {bool expired = false, bool everywhere = false, VoidCallback? openExport}) async {
   final store = services.store;
-  final cloudOn = await store.getSetting(Keys.syncRecords) == '1' || await store.getSetting(Keys.syncPhotos) == '1';
-  if (cloudOn && context.mounted) {
-    final ok = await confirm(context,
-        title: '要登出嗎？',
-        message: '登出後雲端同步會暫停：還沒上傳的修改與照片留在手機上，重新登入同一個帳號後會繼續上傳；'
-            '已經存到雲端的照片，重新登入前不能下載來看（最近 7 天看過的可能還看得到）。',
-        ok: '登出');
-    if (!ok) return;
+  // 先拿好:清完之後回到第一次開啟的畫面,這一頁已經不在了,結果要顯示在那時看得到的畫面上。
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  if (await services.busyForSignOut()) {
+    if (context.mounted) toast(context, '正在匯出、匯入或同步，請等它完成再登出');
+    return false;
   }
-  await services.auth.signOut();
+  if (!context.mounted) return false;
+  if (expired) {
+    final ok = await confirm(context,
+        title: '要登出嗎？', message: '登入已過期，這次登出不會刪除手機上的資料；要刪除，請先重新登入再登出。', ok: '登出');
+    if (!ok) return false;
+    await services.auth.signOut();
+    AppLog.info('auth.signed_out_kept');
+    if (context.mounted) toast(context, '已登出，手機上的資料保留著');
+    return false;
+  }
+  var recordsOn = await store.getSetting(Keys.syncRecords) == '1';
+  if (recordsOn) {
+    if (!context.mounted) return false;
+    await _whileChecking(context, services.syncBeforeSignOut);
+    // 同步時遇到衝突、選了「關閉雲端同步記錄」:當成同步沒開。
+    recordsOn = await store.getSetting(Keys.syncRecords) == '1';
+  }
+  await services.holdCloud();
+  var clearing = false;
+  try {
+    if (!context.mounted) return false;
+    final bool go;
+    if (recordsOn) {
+      final here = await services.onlyHere();
+      final safe = here.records == 0 && here.babies == 0 && here.photos == 0 && !here.unsure;
+      if (!context.mounted) return false;
+      go = safe
+          ? await confirm(context,
+              title: '要登出嗎？',
+              message: '登出後，這支手機上的紀錄與照片會刪除；雲端硬碟裡的保留，之後用同一個帳號登入可以取回。',
+              ok: '登出')
+          : await _confirmLosing(context, here);
+    } else {
+      final choice = await _confirmNoSync(context);
+      if (choice == 'export') openExport?.call();
+      go = choice == 'delete';
+    }
+    if (!go) return false;
+    clearing = true;
+    try {
+      await services.signOutAndClear();
+    } catch (e, st) {
+      // 已經登出、同步已經停住;沒清完的下次開 App 接著清(Services.finishClearing)。
+      AppLog.error('auth.clear_failed', e, st);
+      messenger
+        ?..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(content: Text('已登出，但手機上的資料還沒刪完；下次開啟 App 時會接著刪除。')));
+      return true;
+    }
+    messenger
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+          content: Text(everywhere ? '已登出所有裝置，這支手機上的資料已刪除' : '已登出，這支手機上的資料已刪除'),
+          duration: const Duration(seconds: 5)));
+    return true;
+  } finally {
+    // 清除開始之後不放開:清完會自己放開;中途出錯的話留著,下次開 App 接著清。
+    if (!clearing) services.releaseCloud();
+  }
 }
 
-/// 登出所有裝置:後端讓這個帳號到現在為止的通行證全部失效,成功之後這支手機登出。
-/// 連不上後端、後端拒絕時什麼都不動:其他手機其實還是登入狀態,不能讓這支手機看起來像已經做完了。
-Future<void> signOutEverywhere(BuildContext context, Services services) async {
+/// 同步與等照片傳完的這段時間:擋住畫面並說明在做什麼。
+Future<void> _whileChecking(BuildContext context, Future<void> Function() work) async {
+  final nav = Navigator.of(context, rootNavigator: true);
+  // 關的時候只關這一個(中間可能跳出別的對話框,例如同步衝突)。
+  final route = DialogRoute<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) => const PopScope(
+      canPop: false,
+      child: AlertDialog(
+        content: Row(children: [
+          SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+          SizedBox(width: 16),
+          Expanded(child: Text('正在確認資料都已存到雲端…')),
+        ]),
+      ),
+    ),
+  );
+  unawaited(nav.push(route));
+  try {
+    await work();
+  } finally {
+    if (route.isActive) nav.removeRoute(route);
+  }
+}
+
+/// 有東西只在這支手機上(或不能確定):列出來,預設取消。
+Future<bool> _confirmLosing(BuildContext context, ({int records, int babies, int photos, bool unsure}) here) async {
+  final parts = [
+    if (here.records > 0) '${here.records} 筆紀錄',
+    if (here.babies > 0) '${here.babies} 個寶寶的名稱',
+    if (here.photos > 0) '${here.photos} 張照片',
+  ];
+  final message = [
+    if (parts.isNotEmpty) '還有 ${parts.join('、')}只在這支手機上，現在登出會永久遺失。',
+    if (here.unsure)
+      parts.isEmpty
+          ? '無法確認資料都已存到雲端（同步沒有成功，例如沒有網路，或雲端硬碟的照片資料夾在垃圾桶裡）。現在登出，只在這支手機上的資料會永久遺失。'
+          : '同步也沒有成功，可能還有其他只在這支手機上的資料。',
+  ].join('\n\n');
+  final c = context.colors;
+  final result = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('有資料只在這支手機上'),
+      content: Text(message),
+      actions: [
+        TextButton(
+          style: TextButton.styleFrom(foregroundColor: c.danger),
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('仍要刪除並登出'),
+        ),
+        FilledButton(autofocus: true, onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+      ],
+    ),
+  );
+  return result ?? false;
+}
+
+/// 紀錄同步沒開:'export' 先去匯出、'delete' 刪除並登出、null 取消。
+Future<String?> _confirmNoSync(BuildContext context) {
+  final c = context.colors;
+  return showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('紀錄沒有同步到雲端'),
+      content: const Text('這支手機的紀錄沒有同步到雲端。登出會刪除手機上的全部資料，沒有匯出備份就救不回來。'),
+      actions: [
+        TextButton(
+          style: TextButton.styleFrom(foregroundColor: c.danger),
+          onPressed: () => Navigator.pop(ctx, 'delete'),
+          child: const Text('刪除並登出'),
+        ),
+        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+        FilledButton(autofocus: true, onPressed: () => Navigator.pop(ctx, 'export'), child: const Text('先去匯出')),
+      ],
+    ),
+  );
+}
+
+/// 登出所有裝置:確認之後先請後端讓這個帳號到現在為止的通行證全部失效;成功了,這支手機再照主動登出的
+/// 流程走(先確認資料都在雲端、說明會刪除什麼)。連不上後端、後端拒絕時什麼都不動:其他手機其實還是
+/// 登入狀態,不能讓這支手機看起來像已經做完了。撤銷之後在確認框按取消,這支手機的資料留著,但要重新登入。
+Future<bool> signOutEverywhere(BuildContext context, Services services, {VoidCallback? openExport}) async {
   final ok = await confirm(context,
       title: '登出所有裝置？',
-      message: '用這個帳號登入的每一支手機（包括這支）都要重新登入，才能檢查公用資料的更新、送出意見回饋。\n\n'
-          '這支手機會登出，雲端同步會暫停，重新登入同一個帳號後繼續；其他手機的雲端同步照常進行。'
-          '每支手機上的紀錄與照片都會保留。',
+      message: '用這個帳號登入的每一支手機（包括這支）都要重新登入，才能檢查公用資料的更新、送出意見回饋；'
+          '其他手機的雲端同步照常進行。\n\n'
+          '接著這支手機會登出：先確認資料都已存到雲端，再刪除手機上的紀錄與照片（雲端硬碟裡的保留）。'
+          '在那一步取消的話，資料留在這支手機上，但要重新登入。',
       ok: '登出所有裝置');
-  if (!ok || !context.mounted) return;
+  if (!ok || !context.mounted) return false;
+  if (await services.busyForSignOut()) {
+    if (context.mounted) toast(context, '正在匯出、匯入或同步，請等它完成再登出');
+    return false;
+  }
   try {
     await services.api.revokeAllSessions();
   } on ApiError catch (e) {
     if (context.mounted) toast(context, '沒有登出：${e.message}');
-    return;
+    return false;
   } on NotSignedIn {
     if (context.mounted) toast(context, '登入已過期，請先重新登入再試');
-    return;
+    return false;
   }
   AppLog.info('auth.signed_out_everywhere');
-  await services.auth.signOut();
-  if (context.mounted) toast(context, '已登出所有裝置');
+  if (!context.mounted) return false;
+  return signOutFlow(context, services, everywhere: true, openExport: openExport);
 }
 
 /// 按登入沒有成功時給使用者看的說明。
 String signInMessage(Object e) {
   // 剛登出所有裝置,Google 給的是之前存著的登入資料(AuthService.signIn 已經讓 Google 忘掉它,再按一次就會拿到新的)。
+  if (e is AccountNotOwner) {
+    final owner = e.ownerEmail;
+    return '這支手機上的資料屬於${owner == null ? '另一個 Google 帳號' : ' $owner'}。要換帳號，請先用原本的帳號登入，再登出。';
+  }
   if (e is SessionRefused && e.code == SessionRefused.signedOutEverywhere) {
     return '這個帳號剛登出所有裝置，這次拿到的是之前的登入資料。請再按一次登入；還是不行的話，請過幾分鐘再試。';
   }
@@ -101,7 +257,7 @@ String signInMessage(Object e) {
 /// (雲端硬碟照常能用),所以照登入成功時一樣檢查是不是換了帳號([afterSignIn])。
 Future<void> signInFailed(BuildContext context, Services services, Object e) async {
   if (e is SessionRefused) await afterSignIn(context, services);
-  if (context.mounted) toast(context, signInMessage(e), seconds: e is SessionRefused ? 5 : 3);
+  if (context.mounted) toast(context, signInMessage(e), seconds: e is SessionRefused || e is AccountNotOwner ? 6 : 3);
 }
 
 /// 確保已登入。沒登入就先問要不要登入(開啟任何雲端功能時,若未登入,先跳提醒並可跳轉登入)。
@@ -327,6 +483,9 @@ Future<void> deleteBabyFlow(BuildContext context, WidgetRef ref, Baby baby) asyn
       if (context.mounted) {
         toast(context, e.code == SessionRefused.signedOutEverywhere ? signInMessage(e) : '沒有登入，所以沒有刪除', seconds: 5);
       }
+      return;
+    } on AccountNotOwner catch (e) {
+      if (context.mounted) toast(context, signInMessage(e), seconds: 6);
       return;
     } catch (_) {
       if (context.mounted) toast(context, '沒有登入，所以沒有刪除');

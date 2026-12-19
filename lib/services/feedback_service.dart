@@ -84,6 +84,9 @@ class FeedbackService {
   static const _retryDayKey = 'feedback_retry_day';
   static const _retryCountKey = 'feedback_retry_count';
 
+  /// 存在設定表裡的(每天送出、重送的次數,跟伺服器的每日上限對齊;算這支手機的)。
+  static const settingKeys = {_sentDayKey, _sentCountKey, _retryDayKey, _retryCountKey};
+
   Directory get _queueDir => _queueIn(diagnostics.noBackupDir);
 
   static Directory _queueIn(String noBackupDir) => Directory(p.join(noBackupDir, 'feedback_queue'));

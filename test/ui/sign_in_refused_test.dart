@@ -103,14 +103,15 @@ void main() {
     });
   });
 
-  testWidgets('選了另一個帳號：跟登入成功時一樣，先關掉同步並說明，不會往那個帳號的雲端硬碟同步', (tester) async {
+  testWidgets('選了另一個帳號：不讓登入，說手機上的資料是誰的；同步照舊、不會往那個帳號的雲端硬碟同步', (tester) async {
     google.account = 'u2';
     await run(tester, (services) async {
-      await relogin(tester, '換了 Google 帳號');
-      expect(find.text('換了 Google 帳號'), findsOneWidget);
-      expect(await tester.runAsync(() => services.store.getSetting(Keys.syncRecords)), '0');
-      await tap(tester, find.text('知道了'));
-      expect(find.text(told), findsOneWidget);
+      const owner = '這支手機上的資料屬於 mom@example.com。要換帳號，請先用原本的帳號登入，再登出。';
+      await relogin(tester, owner);
+      expect(find.text(owner), findsOneWidget);
+      expect(services.auth.user!.sub, 'u1');
+      expect(await tester.runAsync(() => services.store.getSetting(Keys.syncRecords)), '1');
+      expect(google.signOuts, 1);
     });
   });
 }

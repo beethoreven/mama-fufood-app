@@ -31,6 +31,12 @@ abstract final class CheckKeys {
 
   /// 開 App 時已經提醒過的新版本:每個版本只提醒一次。
   static const latestNotified = 'latest_notified';
+
+  /// 全部:屬於這支手機、不屬於帳號(主動登出清資料時留著;清掉強制更新的旗標會解除強制更新)。
+  static const all = {
+    lastOkDay, lastAt, failDay, failCount, failAt, checksLeft, checksLeftDay,
+    forceMin, forceReason, forceUrl, forceAt, notice, latestVersion, latestNotified,
+  };
 }
 
 /// 強制更新畫面的「前往更新」能打開的網址。更新網址是後端給的;後端被入侵時,不能讓它把所有人

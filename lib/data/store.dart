@@ -45,6 +45,13 @@ abstract final class Keys {
   static const policyAck = 'policy_ack';
   static const pickerApplyMs = 'picker_apply_ms'; // 捲動選單放手後幾毫秒選定(只存在這支手機,不匯出、不同步)
   static const pickerIdleMs = 'picker_idle_ms'; // 捲動選單沒動幾毫秒選定(同上)
+
+  /// 這支手機上的資料屬於哪個 Google 帳號(sub)與它的 Email。其他帳號不能登入(Services._checkAccount)。
+  static const dataOwner = 'data_owner';
+  static const dataOwnerEmail = 'data_owner_email';
+
+  /// 主動登出、正在清除手機上的資料(Services.signOutAndClear);中途被關掉,下次開 App 接著清。
+  static const clearing = 'clearing_account';
 }
 
 FeedRecord recordFromRow(RecordRow row) => FeedRecord(
@@ -125,6 +132,16 @@ class Store {
     final tmp = File('${f.path}.tmp');
     await tmp.writeAsString(jsonEncode({'server': reading.server, 'local': reading.local}), flush: true);
     await tmp.rename(f.path);
+  }
+
+  /// 主動登出清資料時:忘掉記下的伺服器時間。
+  Future<void> forgetServerTime() async {
+    _clockInMemory = null;
+    final f = _clockFile;
+    if (f == null) return;
+    for (final gone in [f, File('${f.path}.tmp')]) {
+      if (await gone.exists()) await gone.delete();
+    }
   }
 
   Future<({int server, int local})?> _serverClock() async {
