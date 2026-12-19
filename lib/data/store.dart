@@ -1,6 +1,8 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:drift/drift.dart';
+import 'package:path/path.dart' as p;
 
 import '../core/constants.dart';
 import '../core/text.dart';
@@ -65,9 +67,13 @@ FeedRecord recordFromRow(RecordRow row) => FeedRecord(
 
 /// 本機資料的讀寫都經過這裡。
 class Store {
-  Store(this.db);
+  Store(this.db, {this.clockDir});
 
   final AppDb db;
+
+  /// 放伺服器時間([noteServerTime])的資料夾:不備份的資料夾(App 用 Diagnostics.noBackupDir)。
+  /// 沒給(測試)就只記在記憶體裡。
+  String? clockDir;
 
   int _now() => TimeRules.now().toUtc().millisecondsSinceEpoch;
 
@@ -76,19 +82,76 @@ class Store {
   Future<String?> getSetting(String key) async =>
       (await (db.select(db.settings)..where((s) => s.key.equals(key))).getSingleOrNull())?.value;
 
-  Future<void> setSetting(String key, String? value) async {
-    if (value == null) {
-      await (db.delete(db.settings)..where((s) => s.key.equals(key))).go();
-    } else {
-      await db.into(db.settings).insertOnConflictUpdate(SettingsCompanion.insert(key: key, value: value));
-    }
-  }
+  /// 存一個設定;null 是刪掉。
+  ///
+  /// 值沒變就不寫:每次寫入都會讓監看設定的畫面全部重算(AppGate、設定頁),而同步、每日檢查會一直
+  /// 記下很少變的東西。讀和寫在同一個交易裡,較晚的呼叫不會因為較早的那個被略過。
+  Future<void> setSetting(String key, String? value) => db.transaction(() async {
+        if (await getSetting(key) == value) return;
+        if (value == null) {
+          await (db.delete(db.settings)..where((s) => s.key.equals(key))).go();
+        } else {
+          await db.into(db.settings).insertOnConflictUpdate(SettingsCompanion.insert(key: key, value: value));
+        }
+      });
 
   Stream<Map<String, String>> watchSettings() =>
       db.select(db.settings).watch().map((rows) => {for (final r in rows) r.key: r.value});
 
   Future<Map<String, String>> allSettings() async =>
       {for (final r in await db.select(db.settings).get()) r.key: r.value};
+
+  // ── 伺服器的時間 ─────────────────────────────────────────
+
+  /// 伺服器的時間讀到之後,這麼久內拿來校正這支手機的時鐘:每日檢查每天開 App 時都會再讀一次。
+  /// 更久的話,手機的時鐘可能已經被改過了。
+  static const serverClockTrusted = Duration(days: 3);
+
+  ({int server, int local})? _clockInMemory;
+
+  /// 這支手機自己的事,不跟著備份到別支手機,所以放不備份的資料夾,不放資料庫。
+  File? get _clockFile => clockDir == null ? null : File(p.join(clockDir!, 'server_clock.json'));
+
+  /// 每日檢查讀到的伺服器時間,和那一刻這支手機的時間一起記下。
+  Future<void> noteServerTime(DateTime server) async {
+    final reading = (server: server.millisecondsSinceEpoch, local: DateTime.now().millisecondsSinceEpoch);
+    final f = _clockFile;
+    if (f == null) {
+      _clockInMemory = reading;
+      return;
+    }
+    await f.parent.create(recursive: true);
+    final tmp = File('${f.path}.tmp');
+    await tmp.writeAsString(jsonEncode({'server': reading.server, 'local': reading.local}), flush: true);
+    await tmp.rename(f.path);
+  }
+
+  Future<({int server, int local})?> _serverClock() async {
+    final f = _clockFile;
+    if (f == null) return _clockInMemory;
+    try {
+      final m = jsonDecode(await f.readAsString()) as Map;
+      final server = m['server'], local = m['local'];
+      return server is int && local is int ? (server: server, local: local) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 「現在」,判斷雲端的照片存了多久用(毫秒)。
+  ///
+  /// ★ 取這支手機的時鐘和伺服器時鐘換算的較早者:時鐘快了一個月的手機,會把別支手機剛上傳、紀錄還沒
+  ///   同步過來的照片當成很久沒人用。伺服器的時鐘只能往後延,不能提早(錯的伺服器不能讓照片提早被清)。
+  ///   最近沒讀到伺服器的時間,就只用手機的時鐘:丟進垃圾桶的照片之後還救得回來,有紀錄用到會自動還原。
+  Future<int> cloudAgeNow() async {
+    final local = DateTime.now().millisecondsSinceEpoch;
+    final clock = await _serverClock();
+    if (clock == null) return local;
+    final since = local - clock.local;
+    if (since <= -const Duration(hours: 1).inMilliseconds || since >= serverClockTrusted.inMilliseconds) return local;
+    final byServer = local + clock.server - clock.local;
+    return byServer < local ? byServer : local;
+  }
 
   // ── 公用資料 ────────────────────────────────────────────
 

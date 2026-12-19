@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:googleapis/drive/v3.dart' as drive;
 import 'package:googleapis_auth/googleapis_auth.dart' as gauth;
 import 'package:http/io_client.dart';
@@ -116,31 +117,76 @@ class GoogleDriveStore implements CloudStore {
   static const _fields = 'id,name,size,md5Checksum,trashed,createdTime,appProperties';
   final Map<String, String> _folderCache = {};
 
+  /// 這個物件做的每件事(一輪同步、一次照片上傳、一次匯出)共用一組連線和一張存取權杖:以前每個請求都
+  /// 開新的連線(每次都重新握手)、每次都重新要權杖。閒置的連線會自己關掉。第一次用到才建立。
+  IOClient? _pool;
+  IOClient get _connections => _pool ??= IOClient(HttpClient()
+    ..connectionTimeout = const Duration(seconds: 20)
+    ..idleTimeout = const Duration(seconds: 15));
+  Future<String>? _token;
+
+  /// ★ 放棄的請求(超過時間、被網路中斷)要關掉它的連線才會真的停下來,和以前每個請求關掉自己的連線一樣。
+  ///   只是不等它的話,它會繼續送:比重試晚到的寫入,會把雲端換回比較舊的內容。
+  ///   同一組連線上的其他請求也會跟著失敗,和一般斷線一樣重試(多半也卡在同一個網路上);下一個請求開新的。
+  ///   手機自己的錯(例如下載時空間不足)只結束那一個請求,不動其他的。
+  void _abandon(IOClient connections) {
+    if (identical(_pool, connections)) _pool = null;
+    connections.close();
+  }
+
+  /// 存取權杖只要一次;失敗、或被拒絕(401,見 [_dropToken])之後再要。
+  Future<String> _accessToken() {
+    final had = _token;
+    if (had != null) return had;
+    // 不跳授權畫面時,拿權杖也要有時間上限(系統沒有回應時不要讓呼叫的人一直等);
+    // 要跳畫面時是等使用者操作,不設上限。
+    final request = auth.driveAccessToken(interactive: interactive);
+    final token = interactive ? request : request.timeout(_normalTimeout);
+    _token = token;
+    token.then((_) {}, onError: (Object _) {
+      if (identical(_token, token)) _token = null;
+    });
+    return token;
+  }
+
+  /// 雲端硬碟拒絕了 [token](過期):系統下次給新的,這個物件也是。
+  Future<void> _dropToken(String token) async {
+    final had = _token;
+    if (had != null && await had.then((t) => t == token, onError: (Object _) => true)) {
+      if (identical(_token, had)) _token = null;
+    }
+    await auth.dropDriveToken(token);
+  }
+
   /// 一般操作(列表、讀寫小檔)的時間上限;上傳、下載照片另外給長一點,匯出檔不限時間(見 [DriveTransfer])
   /// (同步一次只跑一個,一個沒有上限的請求卡住,之後的同步就全部排在它後面)。
   static const _normalTimeout = Duration(seconds: 60);
   static const _transferTimeout = Duration(minutes: 30);
 
+  /// [_call] 裡代表 [_normalTimeout] 的時間;測試會改短。
+  @visibleForTesting
+  Duration requestTimeout = _normalTimeout;
+
   Future<T> _call<T>(Future<T> Function(drive.DriveApi api) action,
       {bool retried = false, Duration timeout = _normalTimeout}) async {
-    // 不跳授權畫面時,拿權杖也要有時間上限(系統沒有回應時不要讓呼叫的人一直等);
-    // 要跳畫面時是等使用者操作,不設上限。
-    final tokenRequest = auth.driveAccessToken(interactive: interactive);
-    final token = interactive ? await tokenRequest : await tokenRequest.timeout(_normalTimeout);
+    final token = await _accessToken();
+    final connections = _connections;
     final client = gauth.authenticatedClient(
-      IOClient(HttpClient()..connectionTimeout = const Duration(seconds: 20)),
+      connections,
       gauth.AccessCredentials(
         gauth.AccessToken('Bearer', token, DateTime.now().toUtc().add(const Duration(minutes: 50))),
         null,
         DriveScopes.all,
       ),
-      closeUnderlyingClient: true,
+      // 連線留給下一個請求。
+      closeUnderlyingClient: false,
     );
     try {
-      return await action(drive.DriveApi(client)).timeout(timeout);
+      final limit = identical(timeout, _normalTimeout) ? requestTimeout : timeout;
+      return await action(drive.DriveApi(client)).timeout(limit);
     } on drive.DetailedApiRequestError catch (e) {
       if (e.status == 401 && !retried) {
-        await auth.dropDriveToken(token);
+        await _dropToken(token);
         return _call(action, retried: true, timeout: timeout);
       }
       final reason = e.errors.isNotEmpty ? e.errors.first.reason : null;
@@ -156,6 +202,7 @@ class GoogleDriveStore implements CloudStore {
       rethrow;
     } catch (e) {
       AppLog.warn('drive.network_error', {'type': e.runtimeType.toString()});
+      _abandon(connections);
       throw const CloudError('network', '無法連上 Google 雲端硬碟，請確認網路後再試');
     } finally {
       client.close();
@@ -283,7 +330,7 @@ class GoogleDriveStore implements CloudStore {
     }
     return DriveTransfer(
         token: () => auth.driveAccessToken(interactive: false).timeout(_normalTimeout),
-        dropToken: auth.dropDriveToken,
+        dropToken: _dropToken,
         patience: patience);
   }
 

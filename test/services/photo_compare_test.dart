@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:drift/native.dart';
@@ -25,7 +26,8 @@ class _Phone {
         cloudEnabled: () => on(Keys.syncPhotos),
         recordsSynced: () => on(Keys.syncRecords),
         rightAccount: () async => rightAccount,
-        everyRecordHere: sync.hasEveryRecord);
+        everyRecordHere: sync.hasEveryRecord,
+        alsoInUse: sync.photosInKeptDoubles);
   }
 
   final Directory root;
@@ -99,6 +101,39 @@ void main() {
   });
 
   group('每天和雲端對帳', () {
+    test('雲端留著還沒處理的重複紀錄檔（內容不一樣）：它用到的照片也算在用，不丟進垃圾桶', () async {
+      final record = newId();
+      await a.addWithPhoto(recordId: record);
+      await a.syncAll();
+      // 另一支手機的那一份(同一筆紀錄、內容不一樣、比較舊)換了一張照片,還留在雲端等它比對。
+      final theirs = newId();
+      await cloud.upload('x', '$theirs.jpg', Stream.value([1]), 1, 'image/jpeg');
+      final e = cloud.files.values.singleWhere((e) => e.name == CloudNames.record(record));
+      final json = jsonDecode(utf8.decode(e.bytes)) as Map<String, Object?>;
+      cloud.files['double'] = FakeEntry(e.name, utf8.encode(jsonEncode({...json, 'photos': [theirs]})),
+          {...e.props, 'u': '${int.parse(e.props['u']!) - 10}'},
+          appData: true);
+      ageAll();
+      await a.syncAll();
+      expect(entry(theirs).trashed, isFalse);
+    });
+
+    test('手機時鐘快了（每日檢查讀到的伺服器時間比較早）：照片存了多久照伺服器算，不會提早丟', () async {
+      await a.addWithPhoto();
+      final orphan = newId();
+      await cloud.upload('x', '$orphan.jpg', Stream.value([1]), 1, 'image/jpeg');
+      ageAll(); // 照手機的時鐘是 8 天前
+      // 伺服器說現在比手機早 5 天:照伺服器算才 3 天。
+      await a.store.noteServerTime(DateTime.now().subtract(const Duration(days: 5)));
+      await a.syncAll();
+      expect(entry(orphan).trashed, isFalse);
+
+      // 伺服器的時間比手機晚:不會因此提早丟(照手機的算,8 天)。
+      await a.store.noteServerTime(DateTime.now().add(const Duration(days: 30)));
+      await a.syncAll();
+      expect(entry(orphan).trashed, isTrue);
+    });
+
     test('沒有紀錄在用的：超過 7 天才丟進垃圾桶，別支手機上傳的也清得掉；使用者自己的檔案不碰', () async {
       final used = await a.addWithPhoto();
       final orphan = newId();

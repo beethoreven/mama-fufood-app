@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Android 11 的自動備份規則:只備份紀錄資料庫與設定(files/db/)。
-     照片、診斷記錄、待送的意見回饋、安裝 ID 都不備份;照片要靠「照片存到雲端」保護。 -->
+     照片、診斷記錄、待送的意見回饋、安裝 ID 都不備份;照片要靠「照片存到雲端」保護。
+     App 的通行證(不備份資料夾裡的 auth_pass.json,見 StoreAuthStorage)刻意不備份:它是憑證,不能跟著
+     到別支手機;從備份還原的手機記得帳號,按一次「登入」就好。 -->
 <full-backup-content>
     <include domain="file" path="db/" />
 </full-backup-content>

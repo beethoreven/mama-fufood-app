@@ -42,6 +42,9 @@ class FakeCloud implements CloudStore {
   /// 查一個檔案的資料之前做的事。
   Future<void> Function(String name)? beforeMetadata;
 
+  /// 改寫一份 App 專用區的檔案之後做的事(模擬別支手機的寫入比這次晚到)。
+  Future<void> Function(String name)? afterUpdate;
+
   /// 下載一個檔案之前做的事。
   Future<void> Function()? beforeDownload;
 
@@ -91,25 +94,48 @@ class FakeCloud implements CloudStore {
     if (e == null) throw const CloudError('not_found', 'not found');
     e.bytes = bytes;
     e.props.addAll(props);
-    return e.toCloud(fileId);
+    final answer = e.toCloud(fileId);
+    await afterUpdate?.call(e.name);
+    return answer;
   }
+
+  /// 找了幾次資料夾。
+  int folderLookups = 0;
+
+  /// 資料夾的第幾代:使用者把資料夾丟進垃圾桶後,再找就是新建的下一代。
+  var _generation = 0;
+
+  /// 使用者把找到過的資料夾都丟進垃圾桶:之後放進舊資料夾的檔案也在垃圾桶裡,再找會建一個新的。
+  void trashFolders() => _generation++;
+
+  /// 這一代以前的資料夾被永久刪掉了:放進去會回 not_found。
+  var _deletedBefore = 0;
+
+  /// 使用者把找到過的資料夾都永久刪掉:再找會建一個新的。
+  void deleteFolders() => _deletedBefore = ++_generation;
 
   @override
   Future<String> folder(List<String> path) async {
     _check();
-    return 'folder:${path.join('/')}';
+    folderLookups++;
+    return 'folder:$_generation:${path.join('/')}';
   }
 
   @override
   Future<CloudFile> upload(String folderId, String name, Stream<List<int>> data, int length, String mime) async {
     _check();
     if (full) throw const CloudError('storage_full', '你的 Google 雲端硬碟空間不足');
+    if (folderId.startsWith('folder:') && int.parse(folderId.split(':')[1]) < _deletedBefore) {
+      throw const CloudError('not_found', 'not found');
+    }
     final bytes = <int>[];
     await for (final chunk in data) {
       bytes.addAll(chunk);
     }
     final id = _id();
-    files[id] = FakeEntry(name, bytes, {}, appData: false, folder: folderId)..hideMd5 = noMd5;
+    files[id] = FakeEntry(name, bytes, {}, appData: false, folder: folderId)
+      ..hideMd5 = noMd5
+      ..trashed = folderId.startsWith('folder:') && int.parse(folderId.split(':')[1]) < _generation;
     return files[id]!.toCloud(id);
   }
 
@@ -179,9 +205,13 @@ class FakeCloud implements CloudStore {
     if (trashed || !folderTrashed) e.trashed = trashed;
   }
 
+  /// 刪除時回這種錯誤(例如 not_found:別支手機剛刪掉;network:斷線),檔案不動。
+  String? deleteFails;
+
   @override
   Future<void> delete(String fileId) async {
     _check();
+    if (deleteFails case final kind?) throw CloudError(kind, kind);
     files.remove(fileId);
   }
 }

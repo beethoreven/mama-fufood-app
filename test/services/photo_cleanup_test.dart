@@ -110,6 +110,57 @@ void main() {
     expect(await photos.bytesOf('a'), 'a'.codeUnits);
   });
 
+  test('到期時雲端同名的是別的檔案（或沒說 MD5）：不刪，留下來重新上傳', () async {
+    await addPhoto('a');
+    await photos.processCloud();
+    // 雲端那一份被換成別的內容(壞掉的、同名的別的檔案)。
+    cloud.files.values.single.bytes = 'other'.codeUnits;
+    await age(cached('a'), const Duration(days: 8));
+    await photos.processCloud();
+    expect([for (final e in cloud.files.values) String.fromCharCodes(e.bytes)], contains('a'), reason: '這是這一張的最後一份,重新上傳了');
+    expect(await photos.bytesOf('a'), 'a'.codeUnits);
+  });
+
+  test('已經上傳、手機還留著正本，雲端那一份卻是別的檔案：重新上傳，傳好才放掉正本', () async {
+    await addRecord(store, photoIds: ['a']);
+    cloud.noMd5 = true; // 上傳時沒說 MD5:正本先留著
+    await photos.importPhoto('a', 'r', 'a'.codeUnits);
+    await photos.processCloud();
+    expect(own('a').existsSync(), isTrue);
+    cloud.files.values.single
+      ..hideMd5 = false
+      ..bytes = 'other'.codeUnits;
+    cloud.noMd5 = false;
+    await photos.processCloud();
+    await photos.processCloud();
+    expect([for (final e in cloud.files.values) String.fromCharCodes(e.bytes)], contains('a'), reason: '重新上傳了');
+    expect(own('a').existsSync(), isFalse, reason: '傳好、核對過才放掉');
+    expect(await photos.bytesOf('a'), 'a'.codeUnits);
+  });
+
+  test('資料夾找過一次就記住，不是每一輪上傳都找；被丟進垃圾桶或永久刪掉時，同一輪重新找再傳', () async {
+    await addPhoto('a', recordId: 'r1');
+    await photos.processCloud();
+    await addPhoto('b', recordId: 'r2');
+    await photos.processCloud();
+    expect(cloud.folderLookups, 1);
+
+    cloud.trashFolders();
+    await addPhoto('c', recordId: 'r3');
+    await photos.processCloud();
+    expect(cloud.folderLookups, 2);
+    expect(cloud.files.values.where((e) => e.name == 'c.jpg' && e.trashed), isEmpty, reason: '放錯地方的那一份刪掉');
+    expect(cloud.visible, contains('c.jpg'), reason: '同一輪就傳到新的資料夾');
+    expect(own('c').existsSync(), isFalse);
+
+    cloud.deleteFolders();
+    await addPhoto('d', recordId: 'r4');
+    await photos.processCloud();
+    expect(cloud.folderLookups, 3);
+    expect(cloud.visible, contains('d.jpg'));
+    expect(own('d').existsSync(), isFalse);
+  });
+
   test('到期但問不到雲端（沒網路、沒登入、登入別的帳號）：先留著', () async {
     await addPhoto('a');
     await photos.processCloud();

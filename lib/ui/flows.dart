@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -7,6 +9,7 @@ import '../core/time.dart';
 import '../data/store.dart';
 import '../domain/catalog.dart';
 import '../domain/record.dart';
+import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../services/drive_store.dart';
 import '../services/feedback_service.dart';
@@ -47,7 +50,8 @@ Future<void> afterSignIn(BuildContext context, Services services) async {
       );
     }
   }
-  await services.onForeground();
+  // 不等:每日檢查可能要等剛醒來的伺服器,使用者按的那件事不能跟著等。
+  unawaited(services.onForeground());
 }
 
 /// 登出:雲端開關開著時,先確認並說明影響;登出後兩個開關維持原設定,顯示「已暫停(未登入)」。
@@ -63,6 +67,30 @@ Future<void> signOutFlow(BuildContext context, Services services) async {
     if (!ok) return;
   }
   await services.auth.signOut();
+}
+
+/// 登出所有裝置:後端讓這個帳號到現在為止的通行證全部失效,成功之後這支手機登出。
+/// 連不上後端、後端拒絕時什麼都不動:其他手機其實還是登入狀態,不能讓這支手機看起來像已經做完了。
+Future<void> signOutEverywhere(BuildContext context, Services services) async {
+  final ok = await confirm(context,
+      title: '登出所有裝置？',
+      message: '用這個帳號登入的每一支手機（包括這支）都要重新登入，才能檢查公用資料的更新、送出意見回饋。\n\n'
+          '這支手機會登出，雲端同步會暫停，重新登入同一個帳號後繼續；其他手機的雲端同步照常進行。'
+          '每支手機上的紀錄與照片都會保留。',
+      ok: '登出所有裝置');
+  if (!ok || !context.mounted) return;
+  try {
+    await services.api.revokeAllSessions();
+  } on ApiError catch (e) {
+    if (context.mounted) toast(context, '沒有登出：${e.message}');
+    return;
+  } on NotSignedIn {
+    if (context.mounted) toast(context, '登入已過期，請先重新登入再試');
+    return;
+  }
+  AppLog.info('auth.signed_out_everywhere');
+  await services.auth.signOut();
+  if (context.mounted) toast(context, '已登出所有裝置');
 }
 
 /// 確保已登入。沒登入就先問要不要登入(開啟任何雲端功能時,若未登入,先跳提醒並可跳轉登入)。

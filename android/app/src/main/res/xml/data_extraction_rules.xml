@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Android 12 以上的自動備份與換機搬移規則,內容同 backup_rules.xml。 -->
+<!-- Android 12 以上的自動備份與換機搬移規則,內容同 backup_rules.xml(刻意不備份的項目見那邊:
+     App 的通行證放在不備份的資料夾,不上雲端備份,也不搬到新手機)。 -->
 <data-extraction-rules>
     <cloud-backup>
         <include domain="file" path="db/" />

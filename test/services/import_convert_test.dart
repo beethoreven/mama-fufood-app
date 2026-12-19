@@ -29,7 +29,7 @@ void main() {
     await store.setSetting('auth_user', jsonEncode({'sub': 'u1', 'email': 'mom@example.com'}));
     await store.setSetting('auth_app_token', 'mff1.x.y');
     await store.setSetting('auth_app_token_exp', '${DateTime.now().add(const Duration(days: 100)).millisecondsSinceEpoch ~/ 1000}');
-    final auth = AuthService(StoreAuthStorage(store));
+    final auth = AuthService(StoreAuthStorage(store, passDir: Directory.systemTemp.createTempSync('mff_pass_').path));
     await auth.init();
     requests = [];
     // 假後端:照後端的「第 0 版轉第 1 版」規則轉(每筆紀錄補 digestive: null)。

@@ -349,11 +349,19 @@ Future<void> showAccountSheet(BuildContext context, WidgetRef ref, SignedInUser 
           title: const Text('登出'),
           onTap: () => Navigator.pop(ctx, 'logout'),
         ),
+        if (!expired && services.api.configured)
+          ListTile(
+            leading: const Icon(Icons.devices_rounded),
+            title: const Text('登出所有裝置'),
+            subtitle: const Text('用這個帳號登入的其他手機也要重新登入'),
+            onTap: () => Navigator.pop(ctx, 'logout_all'),
+          ),
       ]),
     ),
   );
   if (!context.mounted) return;
   if (action == 'relogin') return signInFlow(context, ref);
+  if (action == 'logout_all') return signOutEverywhere(context, services);
   if (action != 'logout') return;
   await signOutFlow(context, services);
 }

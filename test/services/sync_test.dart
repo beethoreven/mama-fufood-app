@@ -180,6 +180,126 @@ void main() {
       expect(await b.dirty(), 0);
     });
 
+    test('上傳之後，另一支手機的寫入比這次晚到：不算傳成功，當成衝突問，不會在下次同步被悄悄蓋掉', () async {
+      await b.edit(id, 'B 改的');
+      cloud.afterUpdate = (name) async {
+        if (name != CloudNames.record(id)) return;
+        cloud.afterUpdate = null;
+        // A 的寫入比 B 的晚到:雲端留下的是 A 的版本。
+        final e = cloud.files.values.singleWhere((e) => e.name == name);
+        e.bytes = utf8.encode(utf8.decode(e.bytes).replaceAll('B 改的', 'A 晚到的'));
+        e.props['u'] = '${int.parse(e.props['u']!) + 1}';
+      };
+      await b.sync.syncNow(reason: 'test');
+      expect(b.asked, 1, reason: 'B 的修改沒有當成已經傳上去');
+    });
+
+    test('雲端一直在變：連續幾輪都沒做完就停下來交給重試，不算同步成功', () async {
+      await b.edit(id, 'B 改的');
+      b.answer = ConflictChoice.localWins;
+      // 每次問都像剛被別支手機改過。
+      cloud.beforeMetadata = (name) async {
+        if (name != CloudNames.record(id)) return;
+        final e = cloud.files.values.singleWhere((e) => e.name == name);
+        e.props['u'] = '${int.parse(e.props['u']!) + 1}';
+      };
+      await b.sync.syncNow(reason: 'test');
+      expect(b.sync.state, SyncState.failed);
+      expect(await b.store.getSetting(SyncKeys.lastError), 'changed_meanwhile');
+      expect(await b.store.getSetting(SyncKeys.lastOk), isNotNull, reason: '是設定時那一次的,不是這一次');
+      expect(await b.dirty(), 1, reason: '還沒傳上去的修改留著');
+    });
+
+    test('同一筆紀錄在雲端有兩個檔案（兩支手機同時新增）：內容一樣的刪掉多的', () async {
+      final e = cloud.files.values.singleWhere((e) => e.name == CloudNames.record(id));
+      cloud.files['double'] = FakeEntry(e.name, List.of(e.bytes), Map.of(e.props), appData: true);
+      await b.sync.syncNow(reason: 'test');
+      expect(cloud.files.values.where((e) => e.name == CloudNames.record(id)), hasLength(1));
+      expect(b.asked, 0);
+      expect(await note(b), '原本');
+    });
+
+    test('同一筆紀錄的兩個檔案內容不一樣：有其中一份的手機要比對、問使用者，比對過才刪；其他手機不刪', () async {
+      await b.edit(id, 'B 改的');
+      await b.sync.syncNow(reason: 'test');
+      // 另一支手機同時新增了同一筆、內容不一樣,而且比較新:雲端用它那一份。
+      final e = cloud.files.values.singleWhere((e) => e.name == CloudNames.record(id));
+      cloud.files['double'] = FakeEntry(e.name, utf8.encode(utf8.decode(e.bytes).replaceAll('B 改的', '另一支的')),
+          {...e.props, 'u': '${int.parse(e.props['u']!) + 10}'},
+          appData: true)
+        ..createdAt = e.createdAt.add(const Duration(seconds: 1));
+      List<FakeEntry> copies() => [for (final e in cloud.files.values) if (e.name == CloudNames.record(id)) e];
+
+      // 從來沒有 B 那一份的手機:照常用雲端那一份,不刪 B 那一份(B 還沒看過)。
+      final c = Phone(cloud);
+      await c.enable();
+      await c.sync.syncNow(reason: 'test');
+      expect(await note(c), '另一支的');
+      expect(copies(), hasLength(2));
+
+      // B:手機上的是另外那一份,不能被悄悄蓋掉。
+      await b.sync.syncNow(reason: 'test');
+      expect(b.asked, 1);
+      expect(await note(b), '另一支的', reason: '每筆保留較新的');
+      expect(copies(), hasLength(1), reason: '比對過了,多的那個檔案刪掉');
+    });
+
+    test('刪多的檔案時雲端說已經不在（not_found）：當成刪掉了，同步照常成功', () async {
+      final e = cloud.files.values.singleWhere((e) => e.name == CloudNames.record(id));
+      cloud.files['double'] = FakeEntry(e.name, List.of(e.bytes), Map.of(e.props), appData: true);
+      cloud.deleteFails = 'not_found';
+      await b.sync.syncNow(reason: 'test');
+      expect(b.sync.state, SyncState.ok);
+    });
+
+    test('多的檔案在讀過之後又被寫過（只認得一份的舊版 App 剛好寫進它）：這一輪不刪，下一輪當成不一樣的處理', () async {
+      final e = cloud.files.values.singleWhere((e) => e.name == CloudNames.record(id));
+      cloud.files['double'] = FakeEntry(e.name, List.of(e.bytes), Map.of(e.props), appData: true)
+        ..createdAt = e.createdAt.subtract(const Duration(seconds: 1));
+      cloud.beforeMetadata = (name) async {
+        if (name != CloudNames.record(id)) return;
+        cloud.beforeMetadata = null;
+        final old = cloud.files['double']!;
+        old.bytes = utf8.encode(utf8.decode(old.bytes).replaceAll('原本', '舊版寫的'));
+        old.props['u'] = '${int.parse(old.props['u']!) - 1}';
+      };
+      await b.sync.syncNow(reason: 'test');
+      expect(b.sync.state, SyncState.ok);
+      expect(cloud.files.containsKey('double'), isTrue, reason: '沒人看過的新內容不能刪');
+    });
+
+    test('同一筆有兩個檔案、用的那一份讀不懂：這筆的重複檔先跳過，同步照常', () async {
+      final e = cloud.files.values.singleWhere((e) => e.name == CloudNames.record(id));
+      cloud.files['double'] = FakeEntry(e.name, utf8.encode('{"broken"'), Map.of(e.props), appData: true)
+        ..createdAt = e.createdAt.add(const Duration(seconds: 1));
+      await b.sync.syncNow(reason: 'test');
+      expect(b.sync.state, SyncState.ok);
+      expect(cloud.files.values.where((x) => x.name == CloudNames.record(id)), hasLength(2), reason: '讀不懂就不刪');
+    });
+
+    test('同一筆有兩個檔案時，打開修改前比對雲端用的是排在前面（最新）的那一份', () async {
+      final e = cloud.files.values.singleWhere((e) => e.name == CloudNames.record(id));
+      cloud.files['double'] = FakeEntry(e.name, utf8.encode(utf8.decode(e.bytes).replaceAll('原本', '比較新的')),
+          {...e.props, 'u': '${int.parse(e.props['u']!) + 10}'},
+          appData: true)
+        ..createdAt = e.createdAt.add(const Duration(seconds: 1));
+      expect(await b.sync.refreshBeforeEdit(id), isTrue);
+      expect(await note(b), '比較新的');
+    });
+
+    test('上傳確認成功之後，清掉多的版本檔失敗（斷線）：只記下來，不算同步失敗', () async {
+      final m = cloud.files.values.singleWhere((e) => e.name == CloudNames.manifest);
+      cloud.files['manifest2'] = FakeEntry(m.name, List.of(m.bytes), {'v': '1'}, appData: true);
+      await b.edit(id, 'B 改的');
+      cloud.deleteFails = 'network';
+      await b.sync.syncNow(reason: 'test');
+      expect(b.sync.state, SyncState.ok);
+      expect(await b.dirty(), 0);
+      cloud.deleteFails = null;
+      await b.sync.syncNow(reason: 'test');
+      expect(cloud.files.values.where((e) => e.name == CloudNames.manifest), hasLength(1), reason: '下一輪再刪');
+    });
+
     test('修改畫面開著的時候，另一支手機的新版本同步進來：存檔後當成衝突問，不會直接蓋掉', () async {
       final opened = (await b.store.record(id))!;
       await a.edit(id, 'A 改的');
@@ -213,6 +333,112 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 600));
       expect(await note(b), '原本');
     });
+  });
+
+  test('兩支手機同時建立寶寶清單（雲端有兩份）：兩份的寶寶都併進來，合成一份', () async {
+    final cloud = FakeCloud();
+    final a = Phone(cloud);
+    await a.enable();
+    await a.store.addBaby('小寶');
+    await a.sync.syncNow(reason: 'test');
+    final first = cloud.files.values.singleWhere((e) => e.name == CloudNames.babies);
+    final t = DateTime.utc(2026, 10, 23).millisecondsSinceEpoch;
+    cloud.files['double'] = FakeEntry(
+        CloudNames.babies,
+        utf8.encode(jsonEncode({
+          'babies': [
+            {'seq': 2, 'name': '二寶', 'created_at': t, 'updated_at': t, 'deleted': false},
+          ],
+        })),
+        {},
+        appData: true)
+      ..createdAt = first.createdAt.add(const Duration(seconds: 1));
+
+    await a.sync.syncNow(reason: 'test');
+    expect(await a.babyList(), ['1:小寶', '2:二寶']);
+    expect(cloud.files.values.where((e) => e.name == CloudNames.babies), hasLength(1));
+    final b = Phone(cloud);
+    await b.enable();
+    await b.sync.syncNow(reason: 'test');
+    expect(await b.babyList(), ['1:小寶', '2:二寶']);
+  });
+
+  test('多的寶寶清單在合併之後又被寫進新的寶寶（舊版 App 只認得一份）：這一輪不刪，下一輪併進來再刪', () async {
+    final cloud = FakeCloud();
+    final a = Phone(cloud);
+    await a.enable();
+    await a.store.addBaby('小寶');
+    await a.sync.syncNow(reason: 'test');
+    final first = cloud.files.values.singleWhere((e) => e.name == CloudNames.babies);
+    final t = DateTime.utc(2026, 10, 23).millisecondsSinceEpoch;
+    Map<String, Object?> baby(int seq, String name) =>
+        {'seq': seq, 'name': name, 'created_at': t, 'updated_at': t, 'deleted': false};
+    cloud.files['double'] = FakeEntry(
+        CloudNames.babies,
+        utf8.encode(jsonEncode({
+          'babies': [baby(2, '二寶')],
+        })),
+        {},
+        appData: true)
+      ..createdAt = first.createdAt.add(const Duration(seconds: 1));
+    cloud.beforeMetadata = (name) async {
+      if (name != CloudNames.babies) return;
+      cloud.beforeMetadata = null;
+      cloud.files['double']!.bytes = utf8.encode(jsonEncode({
+        'babies': [baby(2, '二寶'), baby(3, '三寶')],
+      }));
+    };
+    await a.sync.syncNow(reason: 'test');
+    expect(cloud.files.containsKey('double'), isTrue);
+    await a.sync.syncNow(reason: 'test');
+    expect(await a.babyList(), ['1:小寶', '2:二寶', '3:三寶']);
+    expect(cloud.files.values.where((e) => e.name == CloudNames.babies), hasLength(1));
+  });
+
+  test('換到 B 帳號同步、再換回 A：A 的雲端不會悄悄蓋掉這段時間的修改；不一樣的都要問過使用者', () async {
+    final clouds = {'A': FakeCloud(), 'B': FakeCloud()};
+    var account = 'A';
+    final phone = Phone(clouds['A']!);
+    final sync = SyncEngine(
+        store: phone.store,
+        cloud: () => clouds[account],
+        enabled: () async => await phone.store.getSetting(Keys.syncRecords) == '1');
+    var asked = <SyncConflict>[];
+    sync.resolver = (conflicts) async {
+      asked = conflicts;
+      return ConflictChoice.keepNewer;
+    };
+    addTearDown(sync.dispose);
+    // 打開同步(換帳號時 App 會先關掉,使用者再自己打開:一律走第一次同步)。
+    Future<void> use(String who) async {
+      account = who;
+      await phone.store.setSetting(Keys.syncRecords, '0');
+      await sync.startFresh(who);
+      await phone.store.setSetting(Keys.syncRecords, '1');
+      await sync.syncNow(reason: 'test');
+      expect(sync.state, SyncState.ok);
+    }
+
+    final baby = await phone.store.addBaby('小寶');
+    final kept = await phone.add(baby.seq, note: '留著');
+    final gone = await phone.add(baby.seq, note: '要刪的', food: 2);
+    final edited = await phone.add(baby.seq, note: '會改的', food: 3);
+    await use('A');
+
+    await use('B');
+    await phone.store.deleteRecord(gone.id);
+    await phone.edit(edited.id, '改過了');
+    await sync.syncNow(reason: 'test');
+
+    asked = [];
+    await use('A');
+    expect({for (final c in asked) c.local.id}, {gone.id, edited.id},
+        reason: '只有這段時間改過的才問;沒改過的不問');
+    final notes = [for (final r in await phone.all(baby.seq)) r.note]..sort();
+    expect(notes, ['改過了', '留著'], reason: '選「每筆保留較新的」:刪掉的沒有回來,修改留著');
+    expect((await phone.store.record(kept.id))!.note, '留著');
+    Map<String, String> propsOf(String id) => clouds['A']!.files.values.singleWhere((f) => f.name == CloudNames.record(id)).props;
+    expect(propsOf(gone.id)['d'], '1', reason: 'A 的雲端也收到刪除');
   });
 
   test('沒有衝突的修改自動合併；同一筆兩邊都改 → 交給使用者選（每筆保留較新的）', () async {

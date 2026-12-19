@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/constants.dart';
 import '../../core/env.dart';
+import '../../core/time.dart';
 import '../../data/store.dart';
 import '../../services/daily_check.dart';
 import '../../services/platform.dart';
@@ -213,7 +214,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ListTile(
           title: const Text('檢查更新'),
           subtitle: Text(Env.backendConfigured
-              ? '（每天最多 10 次${raw[CheckKeys.checksLeft]?.isNotEmpty == true ? '，今天還有 ${raw[CheckKeys.checksLeft]} 次' : ''}）'
+              ? '（每天最多 10 次${raw[CheckKeys.checksLeft]?.isNotEmpty == true && raw[CheckKeys.checksLeftDay] == '${TimeRules.taipeiToday()}' ? '，今天還有 ${raw[CheckKeys.checksLeft]} 次' : ''}）'
               : '這個版本還沒設定後端網址'),
           trailing: _checking
               ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))

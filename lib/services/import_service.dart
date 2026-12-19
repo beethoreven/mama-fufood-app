@@ -200,7 +200,12 @@ class ImportService {
 
   /// 第 10 步:寫入資料、套用設定。replace[name] = true 表示那個同名寶寶要取代。
   /// 匯入的紀錄視為剛修改(之後開同步時會走第一次同步的流程)。
+  /// 畫面測試用:寫入資料之前先等這個(模擬寫入要花一段時間)。
+  @visibleForTesting
+  Future<void> Function()? debugBeforeApply;
+
   Future<ImportSummary> apply(ImportPlan plan, Map<String, bool> replace) async {
+    await debugBeforeApply?.call();
     final db = store.db;
     final now = TimeRules.now().toUtc().millisecondsSinceEpoch;
     final owner = {for (final r in await db.select(db.records).get()) r.id: r.babySeq};

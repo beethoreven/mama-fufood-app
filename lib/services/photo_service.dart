@@ -51,6 +51,8 @@ class DraftPhoto {
 ///
 /// ★ 刪掉之前一律先問雲端現在還有沒有、內容一不一樣,不能相信資料表以前記的:使用者可能在自己的
 ///   雲端硬碟刪了它,手機上這一份就是最後一份。問不到(沒網路、沒登入、登入別的帳號)就先留著。
+const _folderTrashed = 'folder_trashed';
+
 class PhotoService {
   PhotoService(
     this.store, {
@@ -60,7 +62,15 @@ class PhotoService {
     this.rightAccount = _yes,
     this.everyRecordHere = _noneHere,
     this.loadTimeout = PhotoSpec.loadTimeout,
+    this.account = _nobody,
+    this.alsoInUse = _noneMore,
   });
+
+  static String? _nobody() => null;
+  static Future<Set<String>> _noneMore(CloudStore _) async => const {};
+
+  /// 紀錄以外還在用的照片:雲端留著、還沒處理的重複紀錄檔裡的(SyncEngine.photosInKeptDoubles)。
+  final Future<Set<String>> Function(CloudStore cloud) alsoInUse;
 
   static Future<bool> _no() async => false;
   static Future<bool> _yes() async => true;
@@ -86,7 +96,22 @@ class PhotoService {
   /// 雲端的每一筆紀錄,這支手機是不是都有了。少一筆就不能判斷哪些照片沒人用。
   final Future<bool> Function(CloudStore cloud) everyRecordHere;
 
+  /// 現在登入的帳號:記下的資料夾編號([_folder])是哪個帳號的雲端硬碟的。
+  final String? Function() account;
+
   static const folderPath = ['媽媽記副食品', '照片'];
+
+  /// 上次找到的「照片」資料夾編號,和它是哪個帳號的:不必每一輪要上傳時都再找一次。
+  /// 資料夾被丟進垃圾桶、刪掉,或換了帳號,就重新找。
+  ({String? account, String id})? _folder;
+
+  Future<String> _folderIn(CloudStore c) async {
+    final who = account(), known = _folder;
+    if (known != null && known.account == who) return known.id;
+    final id = await c.folder(folderPath);
+    _folder = (account: who, id: id);
+    return id;
+  }
 
   AppDb get _db => store.db;
 
@@ -374,7 +399,7 @@ class PhotoService {
       try {
         await action(item);
       } on CloudError catch (e) {
-        if (e.kind == 'network' || e.isStorageFull) rethrow;
+        if (e.kind == 'network' || e.isStorageFull || e.kind == _folderTrashed) rethrow;
         AppLog.warn('photo.one_failed', {'kind': e.kind});
       } on FileSystemException catch (e) {
         AppLog.warn('photo.one_failed', {'kind': e.runtimeType.toString()});
@@ -424,8 +449,8 @@ class PhotoService {
     return c.findByName('$id.jpg');
   }
 
-  /// 很久沒看的暫存:雲端還有才刪。雲端沒有的話,這就是最後一份,改回手機的正本,
-  /// 「照片存到雲端」開著時會再上傳。
+  /// 很久沒看的暫存:雲端還有同一個檔案才刪。雲端沒有(或那一份是別的檔案、沒說 MD5)的話,
+  /// 這就是最後一份,改回手機的正本,「照片存到雲端」開著時會再上傳。
   Future<void> _endCached(CloudStore c) async {
     final due = [for (final (id, f, _) in await _filesIn('photo_cloud', cache: true)) if (id != null && await _isDue(f)) (id, f)];
     if (due.isEmpty) return;
@@ -433,7 +458,9 @@ class PhotoService {
     await _each(due, (item) async {
       final (id, f) = item;
       final recordId = used[id];
-      final needed = recordId != null && await _cloudCopy(c, id) == null;
+      // ★ 雲端那一份要就是這一張,和放掉手機正本時一樣([_freeLocal]):同名的別的檔案、沒說 MD5 的,
+      //   刪了就哪裡都沒有這一張了。
+      final needed = recordId != null && !await _sameInCloud(c, id, f);
       // 問雲端要花時間,這段時間可能又有人打開它。
       if (!await _isDue(f)) return;
       if (!needed) return deleteIfThere(f);
@@ -441,6 +468,21 @@ class PhotoService {
       await _keepAsOwn(id, recordId);
       await f.rename((await _localFile(id)).path);
     });
+  }
+
+  /// 刪掉雲端的一個檔案;已經不在了,就是要的結果。
+  static Future<void> _drop(CloudStore c, String fileId) async {
+    try {
+      await c.delete(fileId);
+    } on CloudError catch (e) {
+      if (e.kind != 'not_found') rethrow;
+    }
+  }
+
+  /// 雲端有沒有 [file] 這一張:有一份、說了 MD5,而且一樣。
+  Future<bool> _sameInCloud(CloudStore c, String id, File file) async {
+    final copy = await _cloudCopy(c, id);
+    return copy != null && copy.md5 != null && copy.md5 == crypto.md5.convert(await file.readAsBytes()).toString();
   }
 
   /// 資料表說已經在雲端、手機上卻還有正本的(匯入時寫回來的、上次沒刪成的):再確認一次,確認了就不留正本。
@@ -492,11 +534,13 @@ class PhotoService {
       AppLog.info('photo.compare_skipped');
       return;
     }
-    final before = DateTime.now().subtract(Timing.cloudUnusedKeep);
+    final alsoUsed = await alsoInUse(c);
+    // 不只看手機的時鐘(Store.cloudAgeNow):時鐘快了的手機會把剛上傳的照片當成很久以前的。
+    final before = DateTime.fromMillisecondsSinceEpoch(await store.cloudAgeNow()).subtract(Timing.cloudUnusedKeep);
     var cleared = 0, restored = 0, again = 0, missing = 0;
     final used = await store.photosInUse();
     for (final MapEntry(key: id, value: copies) in live.entries) {
-      if (used.containsKey(id)) continue;
+      if (used.containsKey(id) || alsoUsed.contains(id)) continue;
       for (final f in copies) {
         if (f.createdAt == null || f.createdAt!.isAfter(before)) continue;
         if (f.props.containsKey(clearedMark)) continue; // 丟過又出現在這裡:使用者撿回來的
@@ -576,18 +620,17 @@ class PhotoService {
         if (used.containsKey(r.id)) r,
     ];
     if (rows.isEmpty) return;
-    final folder = await c.folder(folderPath);
     final synced = await recordsSynced();
     var done = 0;
     // 很多張(例如剛匯入、剛打開開關)才掛通知;平常存一兩張照片不要打擾。
-    if (rows.length < Limits.manyPhotos) return _each(rows, (row) => _uploadOne(c, folder, synced, row));
+    if (rows.length < Limits.manyPhotos) return _each(rows, (row) => _uploadOne(c, synced, row));
     await LongWork.during('上傳照片', watched: false, (tell) => _each(rows, (row) {
           tell('上傳照片 ${++done}／${rows.length}');
-          return _uploadOne(c, folder, synced, row);
+          return _uploadOne(c, synced, row);
         }));
   }
 
-  Future<void> _uploadOne(CloudStore c, String folder, bool synced, PhotoRow row) async {
+  Future<void> _uploadOne(CloudStore c, bool synced, PhotoRow row) async {
       final file = await _localFile(row.id);
       if (!await file.exists()) return;
       final bytes = await file.readAsBytes();
@@ -602,11 +645,11 @@ class PhotoService {
           return;
         }
       }
-      final uploaded = await c.upload(folder, '${row.id}.jpg', Stream.value(bytes), bytes.length, 'image/jpeg');
+      final uploaded = await _uploadInFolder(c, '${row.id}.jpg', bytes);
       if (uploaded.md5 != null && uploaded.md5 != md5) {
         // 雲端那份和手機上的不一樣:刪掉重傳,手機上的保留。
         AppLog.warn('photo.md5_mismatch');
-        await c.delete(uploaded.id);
+        await _drop(c, uploaded.id);
         return;
       }
       final kept = await (_db.update(_db.photos)..where((x) => x.id.equals(row.id) & x.deleteFromCloud.equals(false)))
@@ -620,14 +663,45 @@ class PhotoService {
       await _freeLocal(row.id, uploaded.md5);
   }
 
+  /// 傳到「照片」資料夾。記下的資料夾編號已經不能用(被永久刪掉、或被丟進垃圾桶,放進去的也跟著在
+  /// 垃圾桶裡),就重新找(找不到會建新的)再傳一次,不讓這一輪因此失敗。重新找的也不能用才停下來。
+  Future<CloudFile> _uploadInFolder(CloudStore c, String name, List<int> bytes) async {
+    for (var attempt = 0;; attempt++) {
+      final folder = await _folderIn(c);
+      final CloudFile uploaded;
+      try {
+        uploaded = await c.upload(folder, name, Stream.value(bytes), bytes.length, 'image/jpeg');
+      } on CloudError catch (e) {
+        if (e.kind != 'not_found') rethrow;
+        _folder = null;
+        AppLog.warn('photo.folder_gone');
+        if (attempt > 0) rethrow;
+        continue;
+      }
+      if (!uploaded.trashed) return uploaded;
+      _folder = null;
+      // 放錯地方的那一份不算傳上去。
+      await _drop(c, uploaded.id);
+      AppLog.warn('photo.folder_trashed');
+      if (attempt > 0) throw const CloudError(_folderTrashed, '「媽媽記副食品」資料夾在雲端硬碟的垃圾桶裡');
+    }
+  }
+
   /// 雲端確定有了,手機上不再保存正本:剛加的、剛看過的轉成暫存(搬過去,不多佔空間),
   /// 很久沒看的(匯入的)直接刪。[cloudMd5] 是雲端剛剛回報的;沒有回報就等於沒有核對過,不刪。
   Future<void> _freeLocal(String id, String? cloudMd5) async {
     if (await _switchingOff()) return;
     final own = await _localFile(id);
     if (!await own.exists()) return;
-    if (cloudMd5 == null || crypto.md5.convert(await own.readAsBytes()).toString() != cloudMd5) {
-      AppLog.warn('photo.kept_unchecked', {'has_md5': cloudMd5 != null});
+    if (cloudMd5 == null) {
+      AppLog.warn('photo.kept_unchecked', {'has_md5': false});
+      return;
+    }
+    if (crypto.md5.convert(await own.readAsBytes()).toString() != cloudMd5) {
+      // 雲端那一份是別的檔案(同名的、壞掉的):手機上的正本留著,當成還沒上傳,等一下重新上傳。
+      // 不然它會一直留在手機上,雲端也一直沒有這一張。
+      AppLog.warn('photo.kept_unchecked', {'has_md5': true});
+      await _setRow(id, const PhotosCompanion(cloudFileId: Value(null), cloudMd5: Value(null)));
       return;
     }
     if (DateTime.now().difference(await own.lastModified()) <= Timing.cacheKeep) {

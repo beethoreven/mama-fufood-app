@@ -16,6 +16,9 @@ abstract final class CheckKeys {
   static const failCount = 'check_fail_count';
   static const failAt = 'check_fail_at';
   static const checksLeft = 'check_left';
+
+  /// [checksLeft] 是哪一天(台北時間)的:隔天就不算數。
+  static const checksLeftDay = 'check_left_day';
   static const forceMin = 'force_min_version';
   static const forceReason = 'force_reason';
   static const forceUrl = 'force_url';
@@ -53,6 +56,9 @@ abstract final class UpdateLinks {
   static String target(String url) => allowed(url) ? url.trim() : website;
 }
 
+/// 一次檢查的結果,給 [DailyCheckService.maybeRun] 決定要不要馬上再問一次。
+enum _Outcome { ok, latestUnknown, notReady, failed, busy }
+
 class ForceUpdate {
   const ForceUpdate({required this.minVersion, required this.reason, required this.url});
 
@@ -65,13 +71,32 @@ class ForceUpdate {
 /// 最低可用 App 版本;失敗至少間隔 2 小時、一天最多重試 5 次;App 設定也可以手動檢查
 /// (和自動檢查共用伺服器的每日 10 次)。「一天」以台北時間計。
 class DailyCheckService extends ChangeNotifier {
-  DailyCheckService({required this.store, required this.auth, required this.api, required this.appVersion});
+  DailyCheckService(
+      {required this.store,
+      required this.auth,
+      required this.api,
+      required this.appVersion,
+      this.coldStartWait = const Duration(seconds: 15)});
 
   final Store store;
   final AuthService auth;
   final ApiClient api;
   final String Function() appVersion;
+
+  /// [maybeRun] 遇到剛醒來的伺服器時,等這麼久再問一次。後端閒置會休眠(Render):叫醒它的那個請求
+  /// 可能等不到回應,或公用資料還沒載入(503,不扣次數)、最新版本還沒查到(在背景查,不等)。
+  /// 稍等一下就都有了;等到兩小時後再試,伺服器又睡了。
+  final Duration coldStartWait;
+
   bool _running = false;
+  Future<void>? _maybeRunning;
+
+  /// 被強制更新擋住時,App 自己發起的檢查至少間隔這麼久(「前往更新」會切到瀏覽器再回來,
+  /// 每次回來都是一次)……
+  static const forcedCheckGap = Duration(hours: 2);
+
+  /// ……而且留下當天最後幾次給「重新檢查」按鈕:伺服器一天只給 10 次,按鈕也算在內。
+  static const checksKeptForButton = 2;
 
   static int compareVersions(String a, String b) {
     List<int> parts(String v) => v.split('.').map((x) => int.tryParse(x) ?? 0).toList();
@@ -121,8 +146,19 @@ class DailyCheckService extends ChangeNotifier {
     return newer;
   }
 
-  /// 開 App 或回到前景時呼叫。
-  Future<void> maybeRun() async {
+  /// 開 App 或回到前景時呼叫。同時只跑一份:檢查還在等伺服器時回到 App,就等同一份,不另開一份。
+  Future<void> maybeRun() {
+    final running = _maybeRunning;
+    if (running != null) return running;
+    final run = _maybeRun();
+    _maybeRunning = run;
+    run.whenComplete(() {
+      if (identical(_maybeRunning, run)) _maybeRunning = null;
+    }).ignore();
+    return run;
+  }
+
+  Future<void> _maybeRun() async {
     // 加上期限之前存的旗標沒有確認時間:從現在起算(沒登入也要算,不然永遠不會過期)。
     final min = await store.getSetting(CheckKeys.forceMin);
     if (min != null && await store.getSetting(CheckKeys.forceAt) == null) {
@@ -133,10 +169,17 @@ class DailyCheckService extends ChangeNotifier {
     // 登入已過期時不自動檢查(一定失敗,還會用掉重試次數);重新登入之後就會恢復。
     if (!api.configured || auth.state != AuthState.signedIn) return;
     final today = '${TimeRules.taipeiToday()}';
-    // 正在被強制更新擋住時,每次開 App 都重新檢查(不受「一天一次」限制):後台可能已經調低門檻,
-    // 不能讓使用者被擋到隔天。每天的次數上限照樣由後端管。
-    final forced = await forceUpdate() != null;
-    if (!forced && await store.getSetting(CheckKeys.lastOkDay) == today) return;
+    // 正在被強制更新擋住時,開 App 與回到 App 都重新檢查(不受「一天一次」限制):後台可能已經調低門檻,
+    // 不能讓使用者被擋到隔天。但要隔開,也不能用掉當天最後幾次。
+    if (await forceUpdate() != null) {
+      final at = int.tryParse(await store.getSetting(CheckKeys.lastAt) ?? '');
+      // 取絕對值:手機時間被往回調時,不能因此很久都不檢查。
+      if (at != null && (DateTime.now().millisecondsSinceEpoch - at).abs() < forcedCheckGap.inMilliseconds) return;
+      final left = await checksLeftToday();
+      if (left != null && left <= checksKeptForButton) return;
+    } else if (await store.getSetting(CheckKeys.lastOkDay) == today) {
+      return;
+    }
     if (await store.getSetting(CheckKeys.failDay) == today) {
       final count = int.tryParse(await store.getSetting(CheckKeys.failCount) ?? '') ?? 0;
       final at = int.tryParse(await store.getSetting(CheckKeys.failAt) ?? '') ?? 0;
@@ -144,18 +187,47 @@ class DailyCheckService extends ChangeNotifier {
       if (DateTime.now().millisecondsSinceEpoch - at < Timing.dailyCheckRetryGap.inMilliseconds) return;
     }
     try {
-      await run();
+      var (_, outcome) = await _check();
+      // 剛醒來的伺服器:稍等就再問一次,不等兩小時。「還沒準備好」不扣當天的次數;
+      // 「不知道最新版」會多用一次,只多問一次。
+      for (var i = 0; i < 2 && outcome == _Outcome.notReady; i++) {
+        await Future<void>.delayed(coldStartWait);
+        (_, outcome) = await _check();
+      }
+      if (outcome == _Outcome.latestUnknown) {
+        await Future<void>.delayed(coldStartWait);
+        (_, outcome) = await _check();
+      }
+      // 還是沒準備好:當天的重試算一次,不是每問一次算一次。
+      if (outcome == _Outcome.notReady) await _noteFailure(today);
     } catch (_) {
       // 已經記下失敗;下次開 App 再試。
     }
   }
 
+  /// 今天還剩幾次檢查(伺服器上次說的);不知道是 null。
+  Future<int?> checksLeftToday() async {
+    if (await store.getSetting(CheckKeys.checksLeftDay) != '${TimeRules.taipeiToday()}') return null;
+    return int.tryParse(await store.getSetting(CheckKeys.checksLeft) ?? '');
+  }
+
   /// 執行一次檢查。手動檢查也走這裡。回傳給使用者看的結果。
+  ///
+  /// 自動檢查正在等伺服器時(例如剛登入),等它跑完再查,不回「正在檢查中」。
   Future<String> run() async {
-    if (_running) return '正在檢查中';
+    final auto = _maybeRunning;
+    if (auto != null) await auto.catchError((Object _) {});
+    return (await _check()).$1;
+  }
+
+  /// 一次檢查:給使用者看的結果,以及結果是哪一種。
+  Future<(String, _Outcome)> _check() async {
+    if (_running) return ('正在檢查中', _Outcome.busy);
     _running = true;
     final source = CatalogSource(store);
     final today = '${TimeRules.taipeiToday()}';
+    // 送出時登入的是哪個帳號:等伺服器的這段時間可能換了帳號,帶回來的新通行證就不是現在這個帳號的。
+    final asking = auth.user?.sub;
     try {
       final datasets = <String, Map<String, Object?>>{};
       for (final name in supportedDatasetFormats.keys) {
@@ -199,16 +271,35 @@ class DailyCheckService extends ChangeNotifier {
         await store.setSetting(CheckKeys.forceAt, null);
       }
       final latest = res['latest_version'];
-      if (latest is String && RegExp(r'^\d+\.\d+\.\d+$').hasMatch(latest)) {
-        await store.setSetting(CheckKeys.latestVersion, latest);
-      }
+      // 伺服器不知道(連不上 GitHub、剛重新啟動):留著上次知道的。
+      final latestKnown = latest is String && RegExp(r'^\d+\.\d+\.\d+$').hasMatch(latest);
+      if (latestKnown) await store.setSetting(CheckKeys.latestVersion, latest);
       await store.setSetting(CheckKeys.lastOkDay, today);
       await store.setSetting(CheckKeys.lastAt, '${DateTime.now().millisecondsSinceEpoch}');
-      await store.setSetting(CheckKeys.checksLeft, '${res['checks_left'] ?? ''}');
-      // 後端順便換了一張新的通行證(舊的發出一段時間了)。
+      final left = res['checks_left'];
+      await store.setSetting(CheckKeys.checksLeft, left is int ? '$left' : null);
+      await store.setSetting(CheckKeys.checksLeftDay, left is int ? today : null);
+      // 伺服器的時間:照片對帳判斷「存了多久」時,不能只靠這支手機的時鐘(見 Store.noteServerTime)。
+      // 沒有送(舊的後端)就沿用上次的;記不下來也不算檢查失敗。
+      final serverTime = res['server_time'];
+      final server = serverTime is String ? DateTime.tryParse(serverTime) : null;
+      if (server != null) {
+        try {
+          await store.noteServerTime(server);
+        } catch (e) {
+          AppLog.warn('check.server_time_not_kept', {'type': e.runtimeType.toString()});
+        }
+      }
+      // 後端順便換了一張新的通行證(舊的發出一段時間了)。存不下來也不算檢查失敗:舊的還能用好幾週。
       final renewed = res['session_token'];
       final renewedExp = res['session_expires_at'];
-      if (renewed is String && renewedExp is int) await auth.renewBackendToken(renewed, renewedExp);
+      if (renewed is String && renewedExp is int) {
+        try {
+          await auth.renewBackendToken(renewed, renewedExp, forSub: asking);
+        } catch (e) {
+          AppLog.warn('check.pass_not_kept', {'type': e.runtimeType.toString()});
+        }
+      }
       AppLog.info('check.ok', {'updated': updated, 'rejected': rejected, 'force': res['force_update'] == true});
       notifyListeners();
       final data = notice ??
@@ -218,29 +309,42 @@ class DailyCheckService extends ChangeNotifier {
               : updated > 0
                   ? '已更新公用資料'
                   : '公用資料已是最新');
+      final outcome = latestKnown ? _Outcome.ok : _Outcome.latestUnknown;
       final newer = await newVersion();
-      if (newer != null) return '有新版本 $newer 可以下載。$data';
-      // 不知道最新版是哪一版時,不能說已是最新。
-      final known = await store.getSetting(CheckKeys.latestVersion);
-      return known != null && compareVersions(appVersion(), known) >= 0 ? 'App 已是最新版，$data' : data;
+      if (newer != null) return ('有新版本 $newer 可以下載。$data', outcome);
+      // 這次伺服器沒說最新版是哪一版:不能說已是最新(上次知道的可能已經舊了)。
+      if (!latestKnown) return ('暫時無法確認有沒有新版本。$data', outcome);
+      return (compareVersions(appVersion(), latest) >= 0 ? 'App 已是最新版，$data' : data, outcome);
     } on ApiError catch (e) {
       AppLog.warn('check.failed', {'status': e.status, 'code': e.code});
       if (e.isDailyLimit) {
         // 今天的額度用完了:今天不再自動重試。
         await store.setSetting(CheckKeys.checksLeft, '0');
+        await store.setSetting(CheckKeys.checksLeftDay, today);
         await store.setSetting(CheckKeys.failDay, today);
         await store.setSetting(CheckKeys.failCount, '${Timing.dailyCheckRetriesPerDay}');
         notifyListeners();
-        return '今天的檢查次數已經用完，明天會自動恢復';
+        return ('今天的檢查次數已經用完，明天會自動恢復', _Outcome.failed);
+      }
+      if (e.isNotReady) {
+        // 不扣當天的次數;maybeRun 稍等再問,再失敗才算一次。
+        return ('暫時無法檢查，請稍後再試', _Outcome.notReady);
+      }
+      if (e.isNetwork && e.code == 'network') {
+        // 完全沒有回應也一樣:還在啟動的伺服器可能超過請求的時間上限。
+        return (e.message, _Outcome.notReady);
       }
       await _noteFailure(today);
-      return e.isNotReady ? '暫時無法檢查，請稍後再試' : e.message;
+      return (e.message, _Outcome.failed);
     } on NotSignedIn {
-      return auth.signedIn ? '登入已過期，請重新登入 Google 帳號，才能更新公用資料' : '請先用 Google 帳號登入，才能更新公用資料';
+      return (
+        auth.signedIn ? '登入已過期，請重新登入 Google 帳號，才能更新公用資料' : '請先用 Google 帳號登入，才能更新公用資料',
+        _Outcome.failed
+      );
     } catch (e, st) {
       AppLog.error('check.error', e, st);
       await _noteFailure(today);
-      return '檢查失敗，請稍後再試';
+      return ('檢查失敗，請稍後再試', _Outcome.failed);
     } finally {
       _running = false;
     }

@@ -62,8 +62,8 @@ class ApiClient {
     }
     if (resp.statusCode == 401 && !retried) {
       // 通行證無效或過期:丟掉,再試一次(這次登入的 ID Token 還在的話會換一張新的;
-      // 換不到就丟 NotSignedIn,請使用者重新登入)。
-      await auth.invalidateBackendToken();
+      // 換不到就丟 NotSignedIn,請使用者重新登入)。只丟這次送出去的那張:請求在路上時換上的新通行證不是被拒絕的那張。
+      await auth.invalidateBackendToken(token);
       return _post(path, body, gzipBody: gzipBody, retried: true);
     }
     Map<String, dynamic> json;
@@ -115,6 +115,9 @@ class ApiClient {
 
   /// 意見回饋。
   Future<Map<String, dynamic>> feedback(Map<String, Object?> body) => _post('/api/v1/feedback', body);
+
+  /// 登出所有裝置:這個帳號到現在為止拿到的每一張通行證(包括這支手機的)都不能再用。
+  Future<void> revokeAllSessions() => _post('/api/v1/session/revoke-all', const <String, Object?>{});
 
   /// 舊格式轉換:只送 data.json(不含照片),壓縮後送出。
   Future<Map<String, dynamic>> convert(Map<String, Object?> dataJson) =>

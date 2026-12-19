@@ -7,6 +7,7 @@ import 'package:google_sign_in_platform_interface/google_sign_in_platform_interf
 import '../core/env.dart';
 import '../core/log.dart';
 import '../core/time.dart';
+import 'api_client.dart' show ApiError;
 
 /// 雲端硬碟的權限(用到才要求)。
 abstract final class DriveScopes {
@@ -54,10 +55,16 @@ enum AuthState { signedOut, signedIn, sessionExpired }
 /// 換通行證:拿 Google 的 ID Token 跟後端換 App 的通行證(見 ApiClient.createSession)。
 typedef SessionExchange = Future<({String token, int expiresAt})> Function(String idToken);
 
-/// 存登入狀態的地方(App 用 Store 的設定;測試可以給記憶體版)。
+/// 存登入狀態的地方(App 用 StoreAuthStorage:帳號在 Store 的設定、通行證在 Android 不備份的資料夾;
+/// 測試可以給記憶體版)。
 abstract class AuthStorage {
   Future<String?> read(String key);
   Future<void> write(String key, String? value);
+}
+
+/// 能一次寫好幾個值的儲存:通行證和到期日不能只存一半(兩次寫入之間 App 被關掉)。
+abstract interface class AuthStorageAllAtOnce {
+  Future<void> writeAll(Map<String, String?> values);
 }
 
 /// Google 登入。
@@ -80,6 +87,9 @@ class AuthService extends ChangeNotifier {
   /// 沒有設定後端的版本是 null,這時不會有「登入已過期」。
   SessionExchange? exchange;
 
+  /// 登出時要一起清掉、不能留給下一個帳號的東西(待送的意見回饋)。建立服務時接上。
+  Future<void> Function()? onSignedOut;
+
   SignedInUser? _user;
   String? _appToken;
   DateTime? _appTokenExpiry;
@@ -90,8 +100,12 @@ class AuthService extends ChangeNotifier {
   bool _initialized = false;
 
   static const _keyUser = 'auth_user';
-  static const _keyToken = 'auth_app_token';
-  static const _keyTokenExpiry = 'auth_app_token_exp';
+  static const _keyToken = tokenKey;
+  static const _keyTokenExpiry = tokenExpiryKey;
+
+  /// App 的通行證與到期日:是憑證,存在 Android 不備份的地方(StoreAuthStorage)。
+  static const tokenKey = 'auth_app_token';
+  static const tokenExpiryKey = 'auth_app_token_exp';
 
   SignedInUser? get user => _user;
 
@@ -191,20 +205,40 @@ class AuthService extends ChangeNotifier {
     } catch (e) {
       AppLog.warn('auth.signout_failed', {'type': e.runtimeType.toString()});
     } finally {
-      await _storage.write(_keyUser, null);
-      await _saveAppToken(null, null);
+      // 每一步各自保護:一步失敗(例如檔案寫不進去)不能讓其他步驟、尤其是「顯示成未登入」跟著沒做。
+      for (final step in [() => _storage.write(_keyUser, null), () => _saveAppToken(null, null)]) {
+        try {
+          await step();
+        } catch (e) {
+          AppLog.warn('auth.signout_step_failed', {'type': e.runtimeType.toString()});
+        }
+      }
+      _appToken = null;
+      _appTokenExpiry = null;
       _idToken = null;
       _idTokenExpiry = null;
       _setUser(null);
       AppLog.info('auth.signed_out');
+      try {
+        await onSignedOut?.call();
+      } catch (e) {
+        AppLog.warn('auth.signout_cleanup_failed', {'type': e.runtimeType.toString()});
+      }
     }
   }
 
   Future<void> _saveAppToken(String? token, int? expiresAt) async {
     _appToken = token;
     _appTokenExpiry = expiresAt == null ? null : DateTime.fromMillisecondsSinceEpoch(expiresAt * 1000, isUtc: true);
-    await _storage.write(_keyToken, token);
-    await _storage.write(_keyTokenExpiry, expiresAt?.toString());
+    final values = {_keyToken: token, _keyTokenExpiry: expiresAt?.toString()};
+    final storage = _storage;
+    if (storage is AuthStorageAllAtOnce) {
+      await (storage as AuthStorageAllAtOnce).writeAll(values);
+    } else {
+      for (final e in values.entries) {
+        await storage.write(e.key, e.value);
+      }
+    }
   }
 
   /// 測試用:模擬「這次開 App 有按登入、手上有一張 ID Token」(真的登入要經過 Google 的畫面)。
@@ -219,7 +253,21 @@ class AuthService extends ChangeNotifier {
     final idToken = _usableIdToken;
     final fn = exchange;
     if (idToken == null || fn == null) throw const NotSignedIn();
-    final result = await fn(idToken);
+    final ({String token, int expiresAt}) result;
+    try {
+      result = await fn(idToken);
+    } on ApiError catch (e) {
+      if (e.status != 401) rethrow;
+      // 後端不收這張 ID Token(例如按了「登出所有裝置」,之前登入時拿到的都不算了):丟掉,
+      // 畫面變成「登入已過期」,不要停在已登入、每個請求卻都失敗。
+      if (identical(_idToken, idToken)) {
+        _idToken = null;
+        _idTokenExpiry = null;
+      }
+      AppLog.warn('auth.id_token_refused');
+      notifyListeners();
+      throw const NotSignedIn();
+    }
     await _saveAppToken(result.token, result.expiresAt);
     AppLog.info('auth.session_created');
     return result.token;
@@ -249,14 +297,24 @@ class AuthService extends ChangeNotifier {
   }
 
   /// 後端在每日檢查的回應裡附了一張新的通行證(舊的發出一段時間了):換上新的。
-  Future<void> renewBackendToken(String token, int expiresAt) async {
-    if (_user == null) return;
+  ///
+  /// [forSub]:帶回這張通行證的那次檢查是替哪個帳號送的。檢查等伺服器醒來可能等很久,這段時間換了
+  /// 別的帳號登入的話,這張不是現在這個帳號的,不換上。
+  Future<void> renewBackendToken(String token, int expiresAt, {String? forSub}) async {
+    if (_user == null || (forSub != null && _user!.sub != forSub)) return;
     await _saveAppToken(token, expiresAt);
     AppLog.info('auth.session_renewed');
   }
 
   /// 後端回 401(通行證無效或過期):丟掉,下次 backendToken() 會試著重換,換不到就要重新登入。
-  Future<void> invalidateBackendToken() async {
+  ///
+  /// [sent] 是被拒絕的那張。手上的已經不是它(請求送出後,每日檢查或重新登入換了新的)就不動:
+  /// 晚回來的 401 只說舊的那張不能用,不能把新的也丟掉。
+  Future<void> invalidateBackendToken([String? sent]) async {
+    if (sent != null && sent != _appToken) {
+      AppLog.info('auth.refusal_of_old_pass');
+      return;
+    }
     await _saveAppToken(null, null);
     notifyListeners();
   }
