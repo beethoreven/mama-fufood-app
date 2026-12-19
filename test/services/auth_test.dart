@@ -11,7 +11,10 @@ import 'package:mama_fufood/data/database.dart';
 import 'package:mama_fufood/data/store.dart';
 import 'package:mama_fufood/services/api_client.dart';
 import 'package:mama_fufood/services/auth_service.dart';
+import 'package:mama_fufood/services/diagnostics.dart';
 import 'package:mama_fufood/services/services.dart';
+import 'package:mama_fufood/ui/flows.dart' show signInMessage;
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 
 class _MemoryStorage implements AuthStorage {
@@ -42,8 +45,13 @@ class _FakePlatform extends GoogleSignInPlatform with MockPlatformInterfaceMixin
   @override
   bool supportsAuthenticate() => true;
 
+  /// 按登入時 Google 給的帳號與 ID Token;沒設就當成這個測試不會按登入。
+  AuthenticationResults? account;
+  int signOuts = 0;
+
   @override
-  Future<AuthenticationResults> authenticate(AuthenticateParameters params) => throw UnimplementedError();
+  Future<AuthenticationResults> authenticate(AuthenticateParameters params) async =>
+      account ?? (throw UnimplementedError());
 
   @override
   bool authorizationRequiresUserInteraction() => false;
@@ -64,7 +72,7 @@ class _FakePlatform extends GoogleSignInPlatform with MockPlatformInterfaceMixin
   Future<void> clearAuthorizationToken(ClearAuthorizationTokenParams params) async {}
 
   @override
-  Future<void> signOut(SignOutParams params) async {}
+  Future<void> signOut(SignOutParams params) async => signOuts++;
 
   @override
   Future<void> disconnect(DisconnectParams params) async {}
@@ -128,12 +136,15 @@ void main() {
 
   test('後端不收這次登入的 ID Token（401，例如登出所有裝置之後）：變成「登入已過期」，不是停在已登入', () async {
     final auth = await restored();
-    auth.exchange = (_) async => throw const ApiError(401, 'invalid_token', '登入已失效');
+    auth.exchange = (_) async => throw const SessionRefused(SessionRefused.signedOutEverywhere);
     auth.debugSetIdToken('google-id', DateTime.now().toUtc().add(const Duration(minutes: 30)));
     expect(auth.state, AuthState.signedIn);
     var told = 0;
     auth.addListener(() => told++);
-    await expectLater(auth.backendToken(), throwsA(isA<NotSignedIn>()));
+    await expectLater(
+        auth.backendToken(),
+        throwsA(isA<NotSignedIn>()
+            .having((e) => e is SessionRefused ? e.code : null, '後端說的原因(往外丟的仍是 NotSignedIn)', 'signed_out_everywhere')));
     expect(auth.state, AuthState.sessionExpired);
     expect(told, greaterThan(0), reason: '畫面要知道');
     // 其他錯誤(連不上)不是被拒絕:ID Token 留著,之後再試。
@@ -141,6 +152,78 @@ void main() {
     auth.exchange = (_) async => throw const ApiError(0, 'network', '連不上');
     await expectLater(auth.backendToken(), throwsA(isA<ApiError>()));
     expect(auth.state, AuthState.signedIn);
+  });
+
+  group('按登入時後端不收 Google 給的憑證（登出所有裝置之後，Google 給了之前存著的舊憑證）', () {
+    const idToken = 'header.eyJleHAiOjQxMDI0NDQ4MDB9.sig'; // exp: 2100 年
+    setUp(() => platform.account = const AuthenticationResults(
+        user: GoogleSignInUserData(email: 'mom@example.com', id: 'u1'),
+        authenticationTokens: AuthenticationTokenData(idToken: idToken)));
+
+    test('讓 Google 登出（下次才拿得到新的憑證），往外丟原因，不當成登入成功', () async {
+      final auth = AuthService(storage, googleConfigured: true);
+      final sent = <String>[];
+      auth.exchange = (token) async {
+        sent.add(token);
+        throw const SessionRefused('signed_out_everywhere');
+      };
+      await expectLater(auth.signIn(), throwsA(isA<SessionRefused>().having((e) => e.code, 'code', 'signed_out_everywhere')));
+      expect(sent, [idToken]);
+      expect(platform.signOuts, 1, reason: '清掉 Google 存著的登入');
+      expect(auth.state, isNot(AuthState.signedIn), reason: '沒有通行證、這張 ID Token 也不能再用');
+    });
+
+    test('換通行證只是連不上：照舊算登入成功，不讓 Google 登出', () async {
+      final auth = AuthService(storage, googleConfigured: true);
+      auth.exchange = (_) async => throw const ApiError(0, 'network', '連不上');
+      final user = await auth.signIn();
+      expect(user.sub, 'u1');
+      expect(platform.signOuts, 0);
+      expect(auth.state, AuthState.signedIn, reason: '這張 ID Token 之後還能換');
+    });
+  });
+
+  group('建立服務時接上的換通行證', () {
+    late Directory dir;
+    late Store store;
+    late http.Response Function() answer;
+
+    setUp(() async {
+      dir = await Directory.systemTemp.createTemp('mff_refused_');
+      store = Store(AppDb(NativeDatabase.memory()));
+    });
+    tearDown(() async {
+      await store.db.close();
+      await dir.delete(recursive: true);
+    });
+
+    Services services() => Services.forTest(
+          store: store,
+          diagnostics: Diagnostics(store)..noBackupDir = dir.path,
+          package: PackageInfo(appName: 'x', packageName: 'x', version: '3.7.0', buildNumber: '3070'),
+          passDir: dir.path,
+          api: (auth) => ApiClient(auth,
+              baseUrl: 'https://backend.test/mama-fufood', client: MockClient((_) async => answer())),
+        );
+
+    test('後端回 401：丟 SessionRefused，帶著後端說的原因', () async {
+      answer = () => http.Response(jsonEncode({'code': 'signed_out_everywhere', 'error': 'x'}), 401);
+      await expectLater(services().auth.exchange!('id'),
+          throwsA(isA<SessionRefused>().having((e) => e.code, 'code', 'signed_out_everywhere')));
+      answer = () => http.Response(jsonEncode({'code': 'invalid_token', 'error': 'x'}), 401);
+      await expectLater(services().auth.exchange!('id'), throwsA(isA<SessionRefused>().having((e) => e.code, 'code', 'invalid_token')));
+    });
+
+    test('其他錯誤（例如後端還在醒來的 503）不是拒絕：照原樣往外丟', () async {
+      answer = () => http.Response(jsonEncode({'code': 'not_ready', 'error': 'x'}), 503);
+      await expectLater(services().auth.exchange!('id'), throwsA(isA<ApiError>().having((e) => e.status, 'status', 503)));
+    });
+  });
+
+  test('登入失敗的說明：剛登出所有裝置、拿到舊憑證時說原因；其他 401 是一般的登入失敗', () {
+    expect(signInMessage(const SessionRefused('signed_out_everywhere')), '這個帳號剛登出所有裝置，這次拿到的是之前的登入資料。請再按一次登入；還是不行的話，請過幾分鐘再試。');
+    expect(signInMessage(const SessionRefused('invalid_token')), '登入沒有成功，請稍後再試');
+    expect(signInMessage(const SessionRefused()), '登入沒有成功，請稍後再試');
   });
 
   SessionExchange neverCalled() => (_) async => fail('不該換通行證');

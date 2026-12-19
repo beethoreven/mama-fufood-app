@@ -75,16 +75,32 @@ class Services {
   /// 放那裡的話上一個測試的通行證會留給下一個。
   @visibleForTesting
   factory Services.forTest(
-      {required Store store, required Diagnostics diagnostics, required PackageInfo package, String? passDir, ApiClient Function(AuthService auth)? api}) {
-    final auth = AuthService(StoreAuthStorage(store, passDir: passDir ?? Directory.systemTemp.createTempSync('mff_pass_').path));
+      {required Store store,
+      required Diagnostics diagnostics,
+      required PackageInfo package,
+      String? passDir,
+      ApiClient Function(AuthService auth)? api,
+      bool googleConfigured = false}) {
+    final auth = AuthService(StoreAuthStorage(store, passDir: passDir ?? Directory.systemTemp.createTempSync('mff_pass_').path),
+        googleConfigured: googleConfigured);
     return Services._(store: store, auth: auth, api: api?.call(auth) ?? ApiClient(auth), diagnostics: diagnostics, package: package)
       .._wire();
   }
 
   void _wire() {
-    auth.exchange = api.configured ? api.createSession : null;
+    auth.exchange = api.configured
+        ? (idToken) async {
+            try {
+              return await api.createSession(idToken);
+            } on ApiError catch (e) {
+              if (e.status == 401) throw SessionRefused(e.code);
+              rethrow;
+            }
+          }
+        : null;
     // 登出時,這個帳號還沒送出的意見回饋一起丟掉:後端用通行證的 Email 當寄件人,不能留給下一個帳號送。
     auth.onSignedOut = () => FeedbackService.dropQueue(diagnostics.noBackupDir);
+    auth.onAccountChosen = _accountChosen;
     check = DailyCheckService(store: store, auth: auth, api: api, appVersion: () => appVersion);
     photos = PhotoService(
       store,
@@ -97,13 +113,13 @@ class Services {
       },
       everyRecordHere: (c) => sync.hasEveryRecord(c),
       account: () => auth.user?.sub,
-      alsoInUse: (c) => sync.photosInKeptDoubles(c),
     );
     housekeeping = Housekeeping(photos: photos, diagnostics: diagnostics);
     sync = SyncEngine(
       store: store,
       cloud: () => auth.signedIn ? GoogleDriveStore(auth, interactive: false) : null,
       enabled: () async => await store.getSetting(Keys.syncRecords) == '1',
+      signedInAs: () => auth.user?.sub,
     );
     sync.onSynced = photos.processCloud;
     exporter = ExportService(store: store, photos: photos, appVersion: () => appVersion);
@@ -116,6 +132,31 @@ class Services {
       appVersion: () => appVersion,
       buildNumber: () => buildNumber,
     );
+  }
+
+  bool _accountSwitched = false;
+
+  /// 按登入選了帳號([AuthService.onAccountChosen]):和上次同步的帳號不同,就關掉兩個雲端開關,
+  /// 不然會往這個帳號的雲端硬碟同步。照片資料夾在垃圾桶的提示是舊帳號的,也拿掉。
+  Future<void> _accountChosen() async {
+    final user = auth.user;
+    if (user == null) return;
+    final synced = await store.getSetting(SyncKeys.account);
+    if (synced == null || synced == user.sub) return;
+    await store.setSetting(Keys.photosFolderTrashed, null);
+    final on = await store.getSetting(Keys.syncRecords) == '1' || await store.getSetting(Keys.syncPhotos) == '1';
+    if (!on) return;
+    await store.setSetting(Keys.syncRecords, '0');
+    await store.setSetting(Keys.syncPhotos, '0');
+    _accountSwitched = true;
+    AppLog.info('auth.account_switched');
+  }
+
+  /// 剛才登入時是不是因為換了帳號而關掉了同步(取走就清掉,畫面只說明一次)。
+  bool takeAccountSwitched() {
+    final was = _accountSwitched;
+    _accountSwitched = false;
+    return was;
   }
 
   /// 使用者按了按鈕的操作用這個:沒有雲端硬碟權限時會跳出 Google 的授權畫面。

@@ -9,6 +9,7 @@ import '../../core/env.dart';
 import '../../core/time.dart';
 import '../../data/store.dart';
 import '../../services/daily_check.dart';
+import '../../services/photo_service.dart' show folderTrashedMessage;
 import '../../services/platform.dart';
 import '../../services/sync_engine.dart';
 import '../../state/providers.dart';
@@ -69,6 +70,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final lastSync = int.tryParse(raw[SyncKeys.lastOk] ?? '');
     final syncError = raw[SyncKeys.lastError];
     final missingPhotos = raw[Keys.photosMissing];
+    final folderTrashed = raw[Keys.photosFolderTrashed] != null && (settings.syncRecords || settings.syncPhotos);
     final latest = raw[CheckKeys.latestVersion];
     final newer = latest != null && DailyCheckService.compareVersions(services.appVersion, latest) < 0 ? latest : null;
     String fmt(int? ms) {
@@ -183,7 +185,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           // 以前的版本可以只開照片;現在不行,請使用者把紀錄同步也打開。
           if (settings.syncPhotos && !settings.syncRecords)
             '「照片存到雲端」開著，但「紀錄與雲端同步」沒有開。手機遺失後只剩照片，對應的紀錄會遺失；其他手機也會以為這些照片沒有人用。請打開「紀錄與雲端同步」。',
-          if (settings.syncRecords && missingPhotos != null)
+          if (folderTrashed) folderTrashedMessage,
+          if (settings.syncRecords && missingPhotos != null && !folderTrashed)
             '有 $missingPhotos 張照片在手機和雲端硬碟都找不到。可能還沒從另一支手機上傳；如果是把雲端硬碟的「媽媽記副食品」資料夾丟進垃圾桶了，請把整個資料夾還原。',
         ])
           Padding(

@@ -7,7 +7,6 @@ import 'package:google_sign_in_platform_interface/google_sign_in_platform_interf
 import '../core/env.dart';
 import '../core/log.dart';
 import '../core/time.dart';
-import 'api_client.dart' show ApiError;
 
 /// 雲端硬碟的權限(用到才要求)。
 abstract final class DriveScopes {
@@ -36,6 +35,16 @@ class NotSignedIn implements Exception {
   String toString() => '請先用 Google 帳號登入';
 }
 
+/// 後端不收拿去換通行證的 Google ID Token([AuthService.exchange] 收到 401)。[code] 是後端回的原因,
+/// 例如 `signed_out_everywhere`:這個帳號在這張 ID Token 發出之後按了「登出所有裝置」。
+class SessionRefused extends NotSignedIn {
+  const SessionRefused([this.code]);
+
+  final String? code;
+
+  static const signedOutEverywhere = 'signed_out_everywhere';
+}
+
 class DriveNotAuthorized implements Exception {
   const DriveNotAuthorized();
 
@@ -53,6 +62,7 @@ class DriveNotAuthorized implements Exception {
 enum AuthState { signedOut, signedIn, sessionExpired }
 
 /// 換通行證:拿 Google 的 ID Token 跟後端換 App 的通行證(見 ApiClient.createSession)。
+/// 後端不收這張 ID Token(401)時丟 [SessionRefused]。
 typedef SessionExchange = Future<({String token, int expiresAt})> Function(String idToken);
 
 /// 存登入狀態的地方(App 用 StoreAuthStorage:帳號在 Store 的設定、通行證在 Android 不備份的資料夾;
@@ -78,10 +88,14 @@ abstract interface class AuthStorageAllAtOnce {
 ///   匯入時才要求,用 Google 的授權 API 拿,不需要先「自動登入」。
 /// - Android 上用系統的帳號選擇畫面(Credential Manager),不開瀏覽器(google_sign_in 7)。
 class AuthService extends ChangeNotifier {
-  AuthService(this._storage, {GoogleSignIn? signIn}) : _signIn = signIn ?? GoogleSignIn.instance;
+  /// [googleConfigured] 只給測試用;App 一律看建置時有沒有帶 Google 的用戶端 ID。
+  AuthService(this._storage, {GoogleSignIn? signIn, bool? googleConfigured})
+      : _signIn = signIn ?? GoogleSignIn.instance,
+        _googleConfigured = googleConfigured ?? Env.googleConfigured;
 
   final AuthStorage _storage;
   final GoogleSignIn _signIn;
+  final bool _googleConfigured;
 
   /// 換通行證的方法,建立服務時接上(ApiClient 也要用 AuthService,所以不能在建構時給)。
   /// 沒有設定後端的版本是 null,這時不會有「登入已過期」。
@@ -89,6 +103,10 @@ class AuthService extends ChangeNotifier {
 
   /// 登出時要一起清掉、不能留給下一個帳號的東西(待送的意見回饋)。建立服務時接上。
   Future<void> Function()? onSignedOut;
+
+  /// 按登入選好帳號、記住之後,換通行證之前(換不換得到都一樣):換了帳號就要關掉同步。建立服務時接上;
+  /// 不靠畫面,畫面可能已經不在了。
+  Future<void> Function()? onAccountChosen;
 
   SignedInUser? _user;
   String? _appToken;
@@ -153,7 +171,7 @@ class AuthService extends ChangeNotifier {
     } catch (e, st) {
       AppLog.error('auth.restore_failed', e, st);
     }
-    if (!Env.googleConfigured) return;
+    if (!_googleConfigured) return;
     try {
       await _signIn.initialize(serverClientId: Env.webClientId);
     } catch (e, st) {
@@ -179,8 +197,12 @@ class AuthService extends ChangeNotifier {
   }
 
   /// 使用者按下登入:選帳號 → 記住帳號 → 換通行證(連不上後端也算登入成功,之後要用時再換)。
+  ///
+  /// 後端不收這次拿到的 ID Token([SessionRefused]):Google 給的可能是登入前就存著的舊憑證(例如剛按了
+  /// 「登出所有裝置」)。先讓 Google 登出、清掉它存著的憑證,下次按登入才會拿到新的;再往外丟,
+  /// 不當成登入成功,畫面說明原因。
   Future<SignedInUser> signIn() async {
-    if (!Env.googleConfigured) throw StateError('這個版本還沒設定 Google 登入');
+    if (!_googleConfigured) throw StateError('這個版本還沒設定 Google 登入');
     await init();
     final account = await _signIn.authenticate();
     final user = SignedInUser(sub: account.id, email: account.email, name: account.displayName, photoUrl: account.photoUrl);
@@ -192,7 +214,19 @@ class AuthService extends ChangeNotifier {
     _setUser(user);
     AppLog.info('auth.signed_in');
     try {
+      await onAccountChosen?.call();
+    } catch (e) {
+      AppLog.warn('auth.account_check_failed', {'type': e.runtimeType.toString()});
+    }
+    try {
       await _exchange();
+    } on SessionRefused {
+      try {
+        await _signIn.signOut();
+      } catch (e) {
+        AppLog.warn('auth.signout_failed', {'type': e.runtimeType.toString()});
+      }
+      rethrow;
     } catch (e) {
       AppLog.warn('auth.exchange_failed', {'type': e.runtimeType.toString()});
     }
@@ -201,7 +235,7 @@ class AuthService extends ChangeNotifier {
 
   Future<void> signOut() async {
     try {
-      if (Env.googleConfigured) await _signIn.signOut();
+      if (_googleConfigured) await _signIn.signOut();
     } catch (e) {
       AppLog.warn('auth.signout_failed', {'type': e.runtimeType.toString()});
     } finally {
@@ -256,17 +290,16 @@ class AuthService extends ChangeNotifier {
     final ({String token, int expiresAt}) result;
     try {
       result = await fn(idToken);
-    } on ApiError catch (e) {
-      if (e.status != 401) rethrow;
+    } on SessionRefused catch (e) {
       // 後端不收這張 ID Token(例如按了「登出所有裝置」,之前登入時拿到的都不算了):丟掉,
       // 畫面變成「登入已過期」,不要停在已登入、每個請求卻都失敗。
       if (identical(_idToken, idToken)) {
         _idToken = null;
         _idTokenExpiry = null;
       }
-      AppLog.warn('auth.id_token_refused');
+      AppLog.warn('auth.id_token_refused', {'code': e.code});
       notifyListeners();
-      throw const NotSignedIn();
+      rethrow;
     }
     await _saveAppToken(result.token, result.expiresAt);
     AppLog.info('auth.session_created');

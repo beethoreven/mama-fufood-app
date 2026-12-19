@@ -39,6 +39,7 @@ abstract final class Keys {
   static const photosSwitchingOff = 'photos_switching_off'; // 正在關掉照片開關(最後一次有進展的時間)
   static const photosComparedDay = 'photos_compared_day'; // 照片上次和雲端對帳的日期
   static const photosMissing = 'photos_missing'; // 對帳時手機和雲端都找不到的張數
+  static const photosFolderTrashed = 'photos_folder_trashed'; // 雲端的照片資料夾在垃圾桶裡(設定頁提示使用者還原)
   static const currentBaby = 'current_baby';
   static const babySeqMax = 'baby_seq_max';
   static const policyAck = 'policy_ack';

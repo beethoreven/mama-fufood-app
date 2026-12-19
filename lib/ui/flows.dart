@@ -29,26 +29,18 @@ import 'widgets/common.dart';
 Future<void> afterSignIn(BuildContext context, Services services) async {
   final user = services.auth.user;
   if (user == null) return;
-  final store = services.store;
-  final syncedAccount = await store.getSetting(SyncKeys.account);
-  final recordsOn = await store.getSetting(Keys.syncRecords) == '1';
-  final photosOn = await store.getSetting(Keys.syncPhotos) == '1';
-  if (syncedAccount != null && syncedAccount != user.sub && (recordsOn || photosOn)) {
-    await store.setSetting(Keys.syncRecords, '0');
-    await store.setSetting(Keys.syncPhotos, '0');
-    AppLog.info('auth.account_switched');
-    if (context.mounted) {
-      await showDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('換了 Google 帳號'),
-          content: const Text('這次登入的帳號和上次同步的帳號不同，已經先關閉「紀錄與雲端同步」和「照片存到雲端」。\n\n'
-              '舊帳號雲端硬碟裡的照片，換帳號後不能下載來看（最近 7 天看過的可能還看得到）。要用這個帳號同步的話，請到 App 設定重新打開，'
-              'App 會比對手機和雲端的資料。'),
-          actions: [FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('知道了'))],
-        ),
-      );
-    }
+  // 開關在登入那一刻就關掉了(Services._accountChosen,不靠畫面);這裡只負責說明。
+  if (services.takeAccountSwitched() && context.mounted) {
+    await showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('換了 Google 帳號'),
+        content: const Text('這次登入的帳號和上次同步的帳號不同，已經先關閉「紀錄與雲端同步」和「照片存到雲端」。\n\n'
+            '舊帳號雲端硬碟裡的照片，換帳號後不能下載來看（最近 7 天看過的可能還看得到）。要用這個帳號同步的話，請到 App 設定重新打開，'
+            'App 會比對手機和雲端的資料。'),
+        actions: [FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('知道了'))],
+      ),
+    );
   }
   // 不等:每日檢查可能要等剛醒來的伺服器,使用者按的那件事不能跟著等。
   unawaited(services.onForeground());
@@ -93,6 +85,25 @@ Future<void> signOutEverywhere(BuildContext context, Services services) async {
   if (context.mounted) toast(context, '已登出所有裝置');
 }
 
+/// 按登入沒有成功時給使用者看的說明。
+String signInMessage(Object e) {
+  // 剛登出所有裝置,Google 給的是之前存著的登入資料(AuthService.signIn 已經讓 Google 忘掉它,再按一次就會拿到新的)。
+  if (e is SessionRefused && e.code == SessionRefused.signedOutEverywhere) {
+    return '這個帳號剛登出所有裝置，這次拿到的是之前的登入資料。請再按一次登入；還是不行的話，請過幾分鐘再試。';
+  }
+  final text = e.toString();
+  if (text.contains('canceled')) return '已取消登入';
+  if (text.contains('還沒設定')) return text.replaceFirst('Bad state: ', '');
+  return '登入沒有成功，請稍後再試';
+}
+
+/// 按登入沒有成功:說明原因。後端不收這次的憑證([SessionRefused])時,選的帳號已經記住了
+/// (雲端硬碟照常能用),所以照登入成功時一樣檢查是不是換了帳號([afterSignIn])。
+Future<void> signInFailed(BuildContext context, Services services, Object e) async {
+  if (e is SessionRefused) await afterSignIn(context, services);
+  if (context.mounted) toast(context, signInMessage(e), seconds: e is SessionRefused ? 5 : 3);
+}
+
 /// 確保已登入。沒登入就先問要不要登入(開啟任何雲端功能時,若未登入,先跳提醒並可跳轉登入)。
 /// backend = true:這個操作要連後端(每日檢查、意見回饋),登入已過期時也要先重新登入。
 Future<bool> ensureSignedIn(BuildContext context, Services services, String why, {bool backend = false}) async {
@@ -108,7 +119,7 @@ Future<bool> ensureSignedIn(BuildContext context, Services services, String why,
     if (context.mounted) await afterSignIn(context, services);
     return backend ? auth.state == AuthState.signedIn : auth.signedIn;
   } catch (e) {
-    if (context.mounted) toast(context, '登入沒有成功，請稍後再試');
+    if (context.mounted) await signInFailed(context, services, e);
     return false;
   }
 }
@@ -311,11 +322,19 @@ Future<void> deleteBabyFlow(BuildContext context, WidgetRef ref, Baby baby) asyn
     if (!relogin) return;
     try {
       await services.auth.signIn();
+    } on SessionRefused catch (e) {
+      if (context.mounted) await afterSignIn(context, services);
+      if (context.mounted) {
+        toast(context, e.code == SessionRefused.signedOutEverywhere ? signInMessage(e) : '沒有登入，所以沒有刪除', seconds: 5);
+      }
+      return;
     } catch (_) {
       if (context.mounted) toast(context, '沒有登入，所以沒有刪除');
       return;
     }
     if (syncedAccount != null && services.auth.user?.sub != syncedAccount) {
+      // 換成了別的帳號:同步跟著關掉(afterSignIn),不然會往這個帳號的雲端硬碟同步。
+      if (context.mounted) await afterSignIn(context, services);
       if (context.mounted) toast(context, '這不是存放這些資料的帳號，所以沒有刪除');
       return;
     }

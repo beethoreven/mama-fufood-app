@@ -68,7 +68,8 @@ class _RemoteRecord {
 /// 同名的檔案排好:用的那一份在最前面。每支手機排出來都一樣。
 ///
 /// 兩支手機同時新增同一個檔案(例如兩支都匯入同一份匯出檔、同時打開同步)時,雲端硬碟會有兩個同名的
-/// 檔案(它不擋同名)。不排的話,每一輪用到哪一份要看清單的順序。
+/// 檔案(它不擋同名)。不排的話,每一輪用到哪一份要看清單的順序。紀錄檔以較晚存的(`u` 較大)為準,
+/// 其他份在這一輪結束時刪掉([SyncEngine._dropLosers])。
 List<CloudFile> _ranked(Iterable<CloudFile> files, int Function(CloudFile f) newer) => files.toList()
   ..sort((a, b) {
     final byValue = newer(b).compareTo(newer(a));
@@ -85,11 +86,17 @@ List<CloudFile> _ranked(Iterable<CloudFile> files, int Function(CloudFile f) new
 /// - 失敗重試:5 分鐘一次、半天上限 10 次,只在 App 開著時;**沒成功絕不刪本機**。
 /// - 一切以單一支手機為優先,第二支手機造成的衝突只求堪用。
 class SyncEngine extends ChangeNotifier {
-  SyncEngine({required this.store, required this.cloud, required this.enabled});
+  SyncEngine({required this.store, required this.cloud, required this.enabled, this.signedInAs = _nobody});
+
+  static String? _nobody() => null;
 
   final Store store;
   final CloudStore? Function() cloud;
   final Future<bool> Function() enabled;
+
+  /// 現在登入的帳號。和同步的帳號([SyncKeys.account])不同時不同步:換帳號後、關掉開關之前的空檔,
+  /// 不能把這支手機的紀錄傳到另一個帳號的雲端硬碟。
+  final String? Function() signedInAs;
   ConflictResolver? resolver;
 
   /// 合併時遇到預期外的狀況(例如同名的寶寶):畫面跳「資料整合出現問題」並提供回報。
@@ -135,6 +142,8 @@ class SyncEngine extends ChangeNotifier {
 
   /// 第一次開啟同步(或換帳號、匯入之後重新打開):走「第一次同步」的流程。
   Future<void> startFresh(String accountSub) async {
+    // 照片資料夾在垃圾桶的提示是舊的那一輪說的(可能是另一個帳號的雲端硬碟):重新看過再說。
+    await store.setSetting(Keys.photosFolderTrashed, null);
     await store.setSetting(SyncKeys.first, '1');
     await store.setSetting(SyncKeys.base, null);
     await store.setSetting(SyncKeys.pending, null);
@@ -151,6 +160,14 @@ class SyncEngine extends ChangeNotifier {
 
   Future<void> _guarded(String reason) async {
     if (!await enabled()) {
+      state = SyncState.off;
+      notifyListeners();
+      return;
+    }
+    final synced = await store.getSetting(SyncKeys.account), who = signedInAs();
+    if (synced != null && who != null && synced != who) {
+      // 登入的不是同步的帳號(開關等一下就會被關掉,見 Services._accountChosen):這次不同步。
+      AppLog.warn('sync.other_account');
       state = SyncState.off;
       notifyListeners();
       return;
@@ -238,48 +255,45 @@ class SyncEngine extends ChangeNotifier {
     final babiesFile = babiesFiles.firstOrNull;
     final byRecord = _records(files);
     final remote = {for (final e in byRecord.entries) e.key: e.value.first};
+    // 同一筆紀錄的其他檔案(兩支手機同時新增):較晚存的贏,輸的在這一輪結束時刪掉(_dropLosers)。
+    final doubled = {for (final e in byRecord.entries) if (e.value.length > 1) e.key: e.value.skip(1).toList()};
     final cloudVersion = manifest?.props['v'];
     final base = await store.getSetting(SyncKeys.base);
     final pending = await store.getSetting(SyncKeys.pending);
     final first = await store.getSetting(SyncKeys.first) == '1' || base == null;
 
+    // 同時建立的其他份先併,正本(最早建立的)最後:序號撞到時正本的寶寶留在原本的序號。
+    // 有好幾份時,同一個寶寶以較晚存的為準(不管是哪一份)。
     var babiesChanged = false;
     for (final f in babiesFiles.reversed) {
-      if (await _mergeBabies(c, f)) babiesChanged = true;
+      if (await _mergeBabies(c, f, onlyNewer: babiesFiles.length > 1)) babiesChanged = true;
     }
-
-    // 同一筆紀錄有兩個檔案:內容一樣的直接刪掉多的;不一樣的留著,交給逐筆比對(見 _merge)。
-    final doubled = await _sortOutDoubles(c, byRecord);
 
     // 使用者改的是比較舊的版本(見 Store.unseenVersion):雲端的版本號沒變,也要逐筆比對才會發現。
     final unseen = await (_db.select(_db.records)..where((r) => r.cloudUpdatedAt.equals(Store.unseenVersion))).get();
+    // 有重複的檔案時也要逐筆比對:這支手機上的可能是輸的那一份,雲端的版本號卻沒變。
     final again = _compareAgain || unseen.isNotEmpty || doubled.isNotEmpty;
     _compareAgain = false;
-    final settled = <CloudFile>[];
     if (!first && !again && cloudVersion == base) {
       // 沒人動過:只要上傳。
     } else if (!first && !again && cloudVersion != null && cloudVersion == pending) {
       // 上次其實傳成功了:雲端和本機一致的,清掉暫存。
       await _markLanded(remote);
-    } else if (!await _merge(c, remote, first: first, doubled: doubled, settled: settled)) {
+    } else if (!await _merge(c, remote, first: first, doubled: doubled)) {
       AppLog.info('sync.changed_meanwhile');
       _compareAgain = true;
       return false;
     }
-    // 這支手機的那一份已經和用的那一份比對過(使用者選過或內容一樣):多的那個檔案可以刪了。
-    // 只是清理:刪不掉下一輪再刪,不讓這一輪失敗。
-    for (final f in settled) {
-      try {
-        await _dropIfUnchanged(c, f);
-      } catch (e) {
-        AppLog.warn('sync.double_not_dropped', {'type': e is CloudError ? e.kind : e.runtimeType.toString()});
-      }
-    }
 
+    // 輸掉的檔案這一輪結束時刪掉。_merge 讀不懂留下的那一份、或還不能刪(見 _merge 的 tie)的紀錄,
+    // 已經從 doubled 拿掉,它的其他份這一輪不刪。
+    final losers = [for (final copies in doubled.values) for (final r in copies) r.file];
     final dirty = await (_db.select(_db.records)..where((r) => r.dirty.equals(true))).get();
     final dirtyBabies = await (_db.select(_db.babies)..where((b) => b.dirty.equals(true))).get();
     babiesChanged = babiesChanged || dirtyBabies.isNotEmpty || babiesFile == null || babiesFiles.length > 1;
-    if (dirty.isEmpty && !babiesChanged && manifest != null && manifests.length == 1) {
+    // ★ 要刪輸掉的檔案時,一定要寫一個新的版本號:寫那一份的手機看到版本號沒變,就不會逐筆比對,
+    //   手機上會一直留著輸掉的內容。
+    if (dirty.isEmpty && !babiesChanged && manifest != null && manifests.length == 1 && losers.isEmpty) {
       // 沒有要上傳的:記下目前的雲端版本就好。
       await _finish(cloudVersion);
       return true;
@@ -371,6 +385,7 @@ class SyncEngine extends ChangeNotifier {
       }
     });
     await _finish(version);
+    await _dropLosers(c, losers);
     AppLog.info('sync.uploaded', {'records': uploaded.length, 'babies': babiesChanged});
     return true;
   }
@@ -393,40 +408,21 @@ class SyncEngine extends ChangeNotifier {
     };
   }
 
-  /// 同一筆紀錄的多的檔案:內容和用的那一份一樣就刪掉;不一樣的留著回傳(紀錄編號 → 那些檔案)。
+  /// 同一筆紀錄輸掉的檔案(同名、較早存的):這一輪做完之後刪掉,不管是哪一支手機寫的。
   ///
-  /// ★ 不一樣的不能直接刪:那是某一支手機的版本,刪了它就在那支手機上被用的那一份蓋掉,沒有人知道。
-  Future<Map<String, List<_RemoteRecord>>> _sortOutDoubles(CloudStore c, Map<String, List<_RemoteRecord>> byRecord) async {
-    final out = <String, List<_RemoteRecord>>{};
-    for (final e in byRecord.entries) {
-      if (e.value.length < 2) continue;
-      final FeedRecord? used;
+  /// 寫那一份的手機下次同步時,手機上記的雲端版本跟留下來的那一份不一樣,會照一般的規則換成它
+  /// (手機上沒改過),或當成兩邊都改過來比對(手機上改過)。
+  ///
+  /// 刪之前再問一次([_dropIfUnchanged]):列出清單之後又被寫過的,下一輪重新比誰較晚存。
+  /// 只是清理:刪不掉下一輪再刪,不讓這一輪失敗。
+  static Future<void> _dropLosers(CloudStore c, List<CloudFile> losers) async {
+    for (final f in losers) {
       try {
-        used = await _download(c, e.value.first);
-      } on FormatException {
-        // 用的那一份讀不懂:這筆的多的檔案先不處理(合併時照樣會遇到它)。
-        AppLog.warn('sync.double_unreadable');
-        continue;
-      }
-      for (final other in e.value.skip(1)) {
-        final FeedRecord? theirs;
-        try {
-          theirs = await _download(c, other);
-        } on FormatException {
-          // 讀不懂的多的那一份:不刪也不用,不擋同步。
-          AppLog.warn('sync.double_unreadable');
-          continue;
-        }
-        final same = used == null || theirs == null ? used == null && theirs == null : ExportFormat.sameContent(used, theirs);
-        if (same) {
-          if (await _dropIfUnchanged(c, other.file)) AppLog.info('sync.double_dropped');
-        } else {
-          (out[e.key] ??= []).add(other);
-          AppLog.warn('sync.double_kept');
-        }
+        if (await _dropIfUnchanged(c, f)) AppLog.info('sync.double_dropped');
+      } catch (e) {
+        AppLog.warn('sync.double_not_dropped', {'type': e is CloudError ? e.kind : e.runtimeType.toString()});
       }
     }
-    return out;
   }
 
   /// 刪掉雲端的一個檔案;已經不在了,就是要的結果。
@@ -528,6 +524,12 @@ class SyncEngine extends ChangeNotifier {
       (_db.update(_db.records)..where((x) => x.id.equals(local.id) & x.updatedAt.equals(local.updatedAt))).write(
           RecordsCompanion(dirty: const Value(false), updatedAt: Value(remoteUpdatedAt), cloudUpdatedAt: Value(remoteUpdatedAt)));
 
+  /// 手機上的這一筆剛換成雲端 [cloudUpdatedAt] 那一份:用下一個時間再傳一次(內容不變)。
+  /// 這段時間又被改過的不動,它本來就會上傳。
+  Future<void> _sendAgain(String id, int cloudUpdatedAt) =>
+      (_db.update(_db.records)..where((x) => x.id.equals(id) & x.cloudUpdatedAt.equals(cloudUpdatedAt) & x.dirty.equals(false)))
+          .write(RecordsCompanion(dirty: const Value(true), updatedAt: Value(cloudUpdatedAt + 1)));
+
   /// 衝突只看內容:寶寶、刪除與否、紀錄的每個欄位;不看最後修改時間。
   static bool _sameContent(RecordRow local, FeedRecord? remote) {
     if (local.deleted || remote == null) return local.deleted && remote == null;
@@ -547,40 +549,87 @@ class SyncEngine extends ChangeNotifier {
 
   /// 逐筆比對。無衝突的自動合併;衝突交給使用者選。回傳 false:比對的時候使用者又改了,要重新比對才能上傳。
   ///
-  /// [doubled]:同一筆紀錄另外留著、內容不一樣的檔案。這支手機上的就是其中一份時,一定要和用的那一份比對
-  /// (不一樣就問使用者);比對過的放進 [settled],這一輪之後刪掉。
+  /// [doubled]:同一筆紀錄輸掉的檔案(見 [_dropLosers])。
   Future<bool> _merge(CloudStore c, Map<String, _RemoteRecord> remote,
-      {required bool first,
-      Map<String, List<_RemoteRecord>> doubled = const {},
-      List<CloudFile>? settled}) async {
+      {required bool first, required Map<String, List<_RemoteRecord>> doubled}) async {
     final locals = {for (final r in await _db.select(_db.records).get()) r.id: r};
     final conflicts = <(RecordRow, _RemoteRecord, FeedRecord?)>[];
     var pulled = 0, arrived = 0, touched = false;
     final coming = remote.entries.where((e) => !locals.containsKey(e.key) && !e.value.deleted).length;
+    // 第一次同步遇到 tie 的紀錄:比對完之後用新的時間再傳一次(見下面)。
+    final tiesFirst = <String, int>{};
     for (final entry in remote.entries) {
       final r = entry.value;
       final local = locals[entry.key];
+      // 輸掉的檔案跟留下的那一份同一個時間、內容卻不一樣:看時間分不出哪支手機上的是哪一份。這支手機
+      // 換成留下的那一份,再用新的時間傳一次,其他手機才會發現雲端的這一筆變了。
+      final tie = (doubled[entry.key] ?? const <_RemoteRecord>[])
+          .any((d) => d.updatedAt == r.updatedAt && (d.file.md5 == null || d.file.md5 != r.file.md5));
+      // 有其他份的紀錄,留下的那一份讀不懂:這筆跳過(手機上的不動),其他份這一輪也不刪。
+      // 沒有其他份的照舊(讀不懂就是同步失敗)。
+      Future<(bool, FeedRecord?)> kept() async {
+        try {
+          return (true, await _download(c, r));
+        } on FormatException {
+          if (!doubled.containsKey(entry.key)) rethrow;
+          AppLog.warn('sync.record_unreadable');
+          doubled.remove(entry.key);
+          return (false, null);
+        }
+      }
+
       if (local == null) {
-        if (r.deleted) continue; // 在別支手機新增又刪掉的,這支手機沒看過,不用管
+        if (r.deleted) {
+          // 在別支手機新增又刪掉的,這支手機沒看過,不用管。但 tie 時輸的那一份是活的紀錄:有那一份的
+          // 手機記的雲端時間跟這個刪除標記一樣,刪了它,那支手機就永遠不會發現已經刪掉。這一輪先不刪,
+          // 等那支手機自己走 tie(換成刪除標記、用新的時間再傳)。
+          if (tie) doubled.remove(entry.key);
+          continue;
+        }
         arriving.value = (++arrived, coming);
-        if (!await _writeRemote(await _download(c, r), entry.key, r.updatedAt, seen: local)) touched = true;
+        final (ok, record) = await kept();
+        if (!ok) continue;
+        if (!await _writeRemote(record, entry.key, r.updatedAt, seen: local)) {
+          touched = true;
+        } else if (tie) {
+          await _sendAgain(entry.key, r.updatedAt);
+        }
+        pulled++;
+        continue;
+      }
+      // 第一次同步(打開同步、換帳號)時手機上的紀錄不一定是 dirty,卻可能和兩份都不一樣:不直接換,
+      // 走下面「比內容、不一樣就問」。
+      if (tie && !local.dirty && !first) {
+        final (ok, record) = await kept();
+        if (!ok) continue;
+        if (await _writeRemote(record, entry.key, r.updatedAt, seen: local)) {
+          await _sendAgain(entry.key, r.updatedAt);
+        } else {
+          touched = true;
+        }
         pulled++;
         continue;
       }
       final known = first ? null : local.cloudUpdatedAt;
-      // 這支手機上的是另外那一份(同時新增的另一個檔案):雲端用的那一份不能直接蓋過來,要比對。
-      final mine = [for (final d in doubled[entry.key] ?? const <_RemoteRecord>[]) if (d.updatedAt == known) d.file];
-      settled?.addAll(mine);
-      if (mine.isEmpty && known == r.updatedAt) {
+      // tie 時同一個時間有兩種內容,不能只看時間就當成一樣。
+      final compare = tie && first;
+      if (compare) tiesFirst[entry.key] = r.updatedAt;
+      if (!compare && known == r.updatedAt) {
         // 雲端沒變;本機有改的話等一下上傳。
-      } else if (mine.isEmpty && known != null && !local.dirty) {
-        if (!await _writeRemote(await _download(c, r), entry.key, r.updatedAt, seen: local)) touched = true;
+      } else if (!compare && known != null && !local.dirty) {
+        final (ok, record) = await kept();
+        if (!ok) continue;
+        if (!await _writeRemote(record, entry.key, r.updatedAt, seen: local)) touched = true;
         pulled++;
-      } else if (local.updatedAt == r.updatedAt && local.deleted == r.deleted) {
+      } else if (!compare && local.updatedAt == r.updatedAt && local.deleted == r.deleted) {
         await _markSame(local, r.updatedAt);
       } else {
         // 兩邊都可能改過:比內容,不比修改時間(例如匯入的紀錄標成剛修改,但內容和雲端一樣)。
-        final remoteRecord = await _download(c, r);
+        final (ok, remoteRecord) = await kept();
+        if (!ok) {
+          tiesFirst.remove(entry.key);
+          continue;
+        }
         if (_sameContent(local, remoteRecord)) {
           await _markSame(local, r.updatedAt);
         } else {
@@ -595,7 +644,10 @@ class SyncEngine extends ChangeNotifier {
       }
     }
     if (pulled > 0) AppLog.info('sync.pulled', {'n': pulled});
-    if (conflicts.isEmpty) return !touched;
+    if (conflicts.isEmpty) {
+      await _bumpTies(tiesFirst);
+      return !touched;
+    }
 
     final list = <SyncConflict>[];
     for (final (local, r, remoteRecord) in conflicts) {
@@ -627,14 +679,27 @@ class SyncEngine extends ChangeNotifier {
             .write(RecordsCompanion(dirty: const Value(true), cloudUpdatedAt: Value(r.updatedAt)));
       }
     }
+    await _bumpTies(tiesFirst);
     return !touched;
+  }
+
+  /// 第一次同步比對過的 tie 紀錄(紀錄編號 → 雲端的時間):不管留下哪一邊,都用比雲端晚的時間再傳一次,
+  /// 有另一份的手機才會發現這一筆變了(同一個時間它會以為雲端沒變)。這段時間又改過的本來就比較晚。
+  Future<void> _bumpTies(Map<String, int> ties) async {
+    for (final MapEntry(key: id, value: at) in ties.entries) {
+      await (_db.update(_db.records)..where((x) => x.id.equals(id) & x.updatedAt.isSmallerOrEqualValue(at)))
+          .write(RecordsCompanion(dirty: const Value(true), updatedAt: Value(at + 1)));
+    }
   }
 
   /// 寶寶清單的合併。寶寶用**名字**認:手機上和雲端同名的就是同一個寶寶,
   /// 手機上的改用雲端的序號(紀錄在雲端是用序號掛在寶寶底下的)。雲端的序號在手機上被另一個
   /// 不同名的寶寶占著,就把那個寶寶換到下一個沒用過的序號。合併後如果還有同名的寶寶,
   /// 是預期外的狀況:丟 [MergeProblem],不自動改名。
-  Future<bool> _mergeBabies(CloudStore c, CloudFile? file) async {
+  ///
+  /// [onlyNewer]:雲端有好幾份清單(同時建立的)。同一個寶寶只在這一份比手機上的晚存時才用它的,
+  /// 不然後併的那一份會蓋掉先併的、比較晚存的那一份。
+  Future<bool> _mergeBabies(CloudStore c, CloudFile? file, {bool onlyNewer = false}) async {
     if (file == null) return false;
     final json = (jsonDecode(utf8.decode(await c.readAppData(file.id))) as Map).cast<String, Object?>();
     final remote = [for (final b in (json['babies'] as List? ?? const [])) (b as Map).cast<String, Object?>()];
@@ -702,7 +767,7 @@ class SyncEngine extends ChangeNotifier {
       }
       final remoteChanged = updatedAt != (local.cloudUpdatedAt ?? -1);
       if (!remoteChanged) continue;
-      final takeRemote = !local.dirty || updatedAt > local.updatedAt;
+      final takeRemote = updatedAt > local.updatedAt || !local.dirty && !onlyNewer;
       if (!takeRemote) continue;
       if (deleted && !local.deleted) {
         // 別支手機刪了這個寶寶(那邊已經過三步確認):這支手機也刪。
@@ -785,16 +850,6 @@ class SyncEngine extends ChangeNotifier {
       if (r.deleted ? local != null && !local.deleted : local?.cloudUpdatedAt != r.updatedAt) return false;
     }
     return true;
-  }
-
-  /// 雲端還留著的重複紀錄檔(內容和用的那一份不一樣,等擁有它的手機比對,見 [_sortOutDoubles])裡用到的照片。
-  /// 那些照片還可能被選回來,照片對帳時要算「在用」。
-  Future<Set<String>> photosInKeptDoubles(CloudStore c) async {
-    final kept = [
-      for (final copies in _records(await c.listAppData(CloudNames.recordPrefix)).values)
-        for (final other in copies.skip(1)) other.file,
-    ];
-    return kept.isEmpty ? <String>{} : photoIdsIn(c, kept);
   }
 
   /// 刪除寶寶時:雲端上屬於這個寶寶的紀錄檔(有開同步時)。

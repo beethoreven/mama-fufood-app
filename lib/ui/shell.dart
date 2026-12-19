@@ -16,7 +16,6 @@ import 'more/settings_page.dart';
 import 'more/text_pages.dart';
 import 'stats/stats_tab.dart';
 import 'theme.dart';
-import 'widgets/common.dart';
 
 /// 更多選單的子頁面。
 class SubPage {
@@ -317,15 +316,8 @@ Future<void> signInFlow(BuildContext context, WidgetRef ref) async {
     await services.auth.signIn();
     if (context.mounted) await afterSignIn(context, services);
   } catch (e) {
-    if (context.mounted) toast(context, _signInMessage(e));
+    if (context.mounted) await signInFailed(context, services, e);
   }
-}
-
-String _signInMessage(Object e) {
-  final text = e.toString();
-  if (text.contains('canceled')) return '已取消登入';
-  if (text.contains('還沒設定')) return text.replaceFirst('Bad state: ', '');
-  return '登入沒有成功，請稍後再試';
 }
 
 Future<void> showAccountSheet(BuildContext context, WidgetRef ref, SignedInUser u) async {

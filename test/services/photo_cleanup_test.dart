@@ -138,27 +138,83 @@ void main() {
     expect(await photos.bytesOf('a'), 'a'.codeUnits);
   });
 
-  test('資料夾找過一次就記住，不是每一輪上傳都找；被丟進垃圾桶或永久刪掉時，同一輪重新找再傳', () async {
+  test('資料夾找過一次就記住，不是每一輪上傳都找；被永久刪掉時，同一輪重新找再傳', () async {
     await addPhoto('a', recordId: 'r1');
     await photos.processCloud();
     await addPhoto('b', recordId: 'r2');
     await photos.processCloud();
     expect(cloud.folderLookups, 1);
 
-    cloud.trashFolders();
-    await addPhoto('c', recordId: 'r3');
-    await photos.processCloud();
-    expect(cloud.folderLookups, 2);
-    expect(cloud.files.values.where((e) => e.name == 'c.jpg' && e.trashed), isEmpty, reason: '放錯地方的那一份刪掉');
-    expect(cloud.visible, contains('c.jpg'), reason: '同一輪就傳到新的資料夾');
-    expect(own('c').existsSync(), isFalse);
-
     cloud.deleteFolders();
     await addPhoto('d', recordId: 'r4');
     await photos.processCloud();
-    expect(cloud.folderLookups, 3);
+    expect(cloud.folderLookups, 2);
     expect(cloud.visible, contains('d.jpg'));
     expect(own('d').existsSync(), isFalse);
+  });
+
+  test('資料夾被丟進垃圾桶：這一輪停下來告訴使用者，不在同一輪自己建新的；放進垃圾桶的那一份刪掉', () async {
+    await addPhoto('a', recordId: 'r1');
+    await photos.processCloud();
+    expect(cloud.folderLookups, 1);
+
+    cloud.trashFolders();
+    await addPhoto('b', recordId: 'r2');
+    await addPhoto('c', recordId: 'r3');
+    await photos.processCloud();
+    expect(cloud.folderLookups, 1, reason: '這一輪不再找(找的時候會建新的資料夾)');
+    expect(cloud.files.values.where((e) => e.name == 'b.jpg' || e.name == 'c.jpg'), isEmpty, reason: '放錯地方的那一份刪掉,下一張也不傳');
+    expect(own('b').existsSync() && own('c').existsSync(), isTrue, reason: '手機上的留著');
+    final trashedFolder = await store.getSetting(Keys.photosFolderTrashed);
+    expect(trashedFolder, startsWith('folder:0:'), reason: '設定頁要說資料夾在垃圾桶裡;記著是哪一個資料夾');
+
+    // 下一輪:跟沒有被丟進垃圾桶時一樣重新找資料夾(會建新的)再傳。傳進新的資料夾不算數:
+    // 舊的那個還在垃圾桶裡,裡面的照片只剩那一份,提示一直留著。
+    await photos.processCloud();
+    expect(cloud.folderLookups, 2);
+    expect(cloud.visible, containsAll(['b.jpg', 'c.jpg']));
+    expect(await store.getSetting(Keys.photosFolderTrashed), trashedFolder);
+    await photos.processCloud();
+    expect(await store.getSetting(Keys.photosFolderTrashed), trashedFolder);
+
+    // 使用者把它還原:下一輪拿掉提示。
+    cloud.restoreFolders();
+    await photos.processCloud();
+    expect(await store.getSetting(Keys.photosFolderTrashed), isNull);
+  });
+
+  test('一次傳好幾張、其中一張發現資料夾在垃圾桶：同一輪其他張不再找資料夾、不建新的', () async {
+    await addPhoto('a', recordId: 'r1');
+    await photos.processCloud();
+    cloud.trashFolders();
+    final more = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'];
+    for (final (i, id) in more.indexed) {
+      await addPhoto(id, recordId: 'm$i');
+    }
+    await photos.processCloud();
+    expect(cloud.folderLookups, 1, reason: '這一輪沒有再找(找的時候會建新的資料夾)');
+    for (final id in more) {
+      expect(cloud.files.values.where((e) => e.name == '$id.jpg'), isEmpty, reason: '垃圾桶裡沒有留下傳錯的');
+      expect(own(id).existsSync(), isTrue);
+    }
+    expect(await store.getSetting(Keys.photosFolderTrashed), isNotNull);
+
+    // 下一輪:重新找資料夾(建新的)再傳。
+    await photos.processCloud();
+    expect(cloud.folderLookups, 2);
+    expect(cloud.visible, containsAll([for (final id in more) '$id.jpg']));
+  });
+
+  test('在垃圾桶的資料夾後來被永久刪掉：拿掉提示', () async {
+    await addPhoto('a', recordId: 'r1');
+    await photos.processCloud();
+    cloud.trashFolders();
+    await addPhoto('b', recordId: 'r2');
+    await photos.processCloud();
+    expect(await store.getSetting(Keys.photosFolderTrashed), isNotNull);
+    cloud.deleteFolders();
+    await photos.processCloud();
+    expect(await store.getSetting(Keys.photosFolderTrashed), isNull);
   });
 
   test('到期但問不到雲端（沒網路、沒登入、登入別的帳號）：先留著', () async {

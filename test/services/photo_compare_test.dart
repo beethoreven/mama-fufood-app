@@ -26,8 +26,7 @@ class _Phone {
         cloudEnabled: () => on(Keys.syncPhotos),
         recordsSynced: () => on(Keys.syncRecords),
         rightAccount: () async => rightAccount,
-        everyRecordHere: sync.hasEveryRecord,
-        alsoInUse: sync.photosInKeptDoubles);
+        everyRecordHere: sync.hasEveryRecord);
   }
 
   final Directory root;
@@ -101,11 +100,11 @@ void main() {
   });
 
   group('每天和雲端對帳', () {
-    test('雲端留著還沒處理的重複紀錄檔（內容不一樣）：它用到的照片也算在用，不丟進垃圾桶', () async {
+    test('同一筆紀錄的重複檔：輸的那一份（較早存的）刪掉，只有它用到的照片照常當成沒人用；留下的那一份用到的不動', () async {
       final record = newId();
-      await a.addWithPhoto(recordId: record);
+      final mine = await a.addWithPhoto(recordId: record);
       await a.syncAll();
-      // 另一支手機的那一份(同一筆紀錄、內容不一樣、比較舊)換了一張照片,還留在雲端等它比對。
+      // 另一支手機同時新增了同一筆、比較早存,用的是另一張照片。
       final theirs = newId();
       await cloud.upload('x', '$theirs.jpg', Stream.value([1]), 1, 'image/jpeg');
       final e = cloud.files.values.singleWhere((e) => e.name == CloudNames.record(record));
@@ -115,7 +114,9 @@ void main() {
           appData: true);
       ageAll();
       await a.syncAll();
-      expect(entry(theirs).trashed, isFalse);
+      expect(cloud.files.containsKey('double'), isFalse);
+      expect(entry(theirs).trashed, isTrue);
+      expect(entry(mine).trashed, isFalse);
     });
 
     test('手機時鐘快了（每日檢查讀到的伺服器時間比較早）：照片存了多久照伺服器算，不會提早丟', () async {
@@ -267,12 +268,29 @@ void main() {
       expect(await a.store.getSetting(Keys.photosMissing), '1');
     });
 
-    test('整個資料夾在垃圾桶、單獨還原沒有用：手機上有的重新上傳', () async {
+    test('整個資料夾在垃圾桶、單獨還原沒有用：告訴使用者去還原，不自己重新上傳；還原之後就不再提示', () async {
       final id = await a.addWithPhoto();
       await a.syncAll();
       entry(id).trashed = true;
       cloud.folderTrashed = true;
       await a.syncAll();
+      final fileId = cloud.files.entries.singleWhere((e) => e.value.name == '$id.jpg').key;
+      expect(await a.store.getSetting(Keys.photosFolderTrashed), fileId, reason: '記著跟著資料夾進垃圾桶的那一張');
+      expect(cloud.visible, isEmpty, reason: '不另外傳一份');
+      expect(await a.store.getSetting(Keys.photosComparedDay), isNull, reason: '沒對完:下一輪再對');
+
+      // 資料夾還在垃圾桶:之後每一輪只看那一張還在不在垃圾桶,不再重跑整套對帳(不再一張張還原)。
+      final calls = cloud.setTrashedCalls;
+      await a.syncAll();
+      await a.syncAll();
+      expect(cloud.setTrashedCalls, calls);
+      expect(await a.store.getSetting(Keys.photosFolderTrashed), fileId);
+
+      // 使用者到雲端硬碟的垃圾桶把資料夾還原:拿掉提示,馬上對帳(不必等明天)。
+      cloud.folderTrashed = false;
+      entry(id).trashed = false;
+      await a.syncAll(nextDay: false);
+      expect(await a.store.getSetting(Keys.photosFolderTrashed), isNull);
       expect(cloud.visible, ['$id.jpg']);
     });
 

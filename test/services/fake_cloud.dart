@@ -106,7 +106,17 @@ class FakeCloud implements CloudStore {
   var _generation = 0;
 
   /// 使用者把找到過的資料夾都丟進垃圾桶:之後放進舊資料夾的檔案也在垃圾桶裡,再找會建一個新的。
-  void trashFolders() => _generation++;
+  void trashFolders() => _trashedGenerations.add(_generation++);
+
+  /// 使用者把丟進垃圾桶的資料夾都還原(新建的那些照舊)。
+  void restoreFolders() => _trashedGenerations.clear();
+
+  final _trashedGenerations = <int>{};
+
+  int _generationOf(String folderId) => int.parse(folderId.split(':')[1]);
+
+  /// setTrashed 被呼叫了幾次(丟進或拿出垃圾桶)。
+  int setTrashedCalls = 0;
 
   /// 這一代以前的資料夾被永久刪掉了:放進去會回 not_found。
   var _deletedBefore = 0;
@@ -125,7 +135,7 @@ class FakeCloud implements CloudStore {
   Future<CloudFile> upload(String folderId, String name, Stream<List<int>> data, int length, String mime) async {
     _check();
     if (full) throw const CloudError('storage_full', '你的 Google 雲端硬碟空間不足');
-    if (folderId.startsWith('folder:') && int.parse(folderId.split(':')[1]) < _deletedBefore) {
+    if (folderId.startsWith('folder:') && _generationOf(folderId) < _deletedBefore) {
       throw const CloudError('not_found', 'not found');
     }
     final bytes = <int>[];
@@ -135,7 +145,7 @@ class FakeCloud implements CloudStore {
     final id = _id();
     files[id] = FakeEntry(name, bytes, {}, appData: false, folder: folderId)
       ..hideMd5 = noMd5
-      ..trashed = folderId.startsWith('folder:') && int.parse(folderId.split(':')[1]) < _generation;
+      ..trashed = folderId.startsWith('folder:') && _trashedGenerations.contains(_generationOf(folderId));
     return files[id]!.toCloud(id);
   }
 
@@ -172,9 +182,16 @@ class FakeCloud implements CloudStore {
   @override
   Future<CloudFile?> metadata(String fileId) async {
     _check();
+    if (fileId.startsWith('folder:')) {
+      // 資料夾:永久刪掉的查不到。
+      final gen = _generationOf(fileId);
+      if (gen < _deletedBefore) return null;
+      return CloudFile(id: fileId, name: fileId.split(':').last, trashed: _trashedGenerations.contains(gen));
+    }
     if (files[fileId] case final e?) await beforeMetadata?.call(e.name);
     return files[fileId]?.toCloud(fileId);
   }
+
 
   @override
   Future<CloudFile?> findByName(String name) async {
@@ -200,6 +217,7 @@ class FakeCloud implements CloudStore {
     _check();
     final e = files[fileId];
     if (e == null) return;
+    setTrashedCalls++;
     if (refuseTrash) throw const CloudError('unauthorized', '雲端硬碟的權限不足，請重新登入');
     trashed ? e.props[clearedMark] = '1' : e.props.remove(clearedMark);
     if (trashed || !folderTrashed) e.trashed = trashed;

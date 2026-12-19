@@ -53,6 +53,18 @@ class DraftPhoto {
 ///   雲端硬碟刪了它,手機上這一份就是最後一份。問不到(沒網路、沒登入、登入別的帳號)就先留著。
 const _folderTrashed = 'folder_trashed';
 
+/// 照片資料夾被丟進雲端硬碟的垃圾桶時,設定頁顯示的說明。
+const folderTrashedMessage = '雲端硬碟的「媽媽記副食品/照片」資料夾在垃圾桶裡，照片只剩那裡的一份。'
+    '請到雲端硬碟的垃圾桶把它還原。';
+
+/// 照片資料夾在雲端硬碟的垃圾桶裡。[id]:用來之後確認它還在不在垃圾桶的檔案(資料夾本身,或跟著它
+/// 進垃圾桶的一張照片)。
+class _FolderTrashedError extends CloudError {
+  const _FolderTrashedError(this.id) : super(_folderTrashed, folderTrashedMessage);
+
+  final String id;
+}
+
 class PhotoService {
   PhotoService(
     this.store, {
@@ -63,14 +75,9 @@ class PhotoService {
     this.everyRecordHere = _noneHere,
     this.loadTimeout = PhotoSpec.loadTimeout,
     this.account = _nobody,
-    this.alsoInUse = _noneMore,
   });
 
   static String? _nobody() => null;
-  static Future<Set<String>> _noneMore(CloudStore _) async => const {};
-
-  /// 紀錄以外還在用的照片:雲端留著、還沒處理的重複紀錄檔裡的(SyncEngine.photosInKeptDoubles)。
-  final Future<Set<String>> Function(CloudStore cloud) alsoInUse;
 
   static Future<bool> _no() async => false;
   static Future<bool> _yes() async => true;
@@ -104,6 +111,11 @@ class PhotoService {
   /// 上次找到的「照片」資料夾編號,和它是哪個帳號的:不必每一輪要上傳時都再找一次。
   /// 資料夾被丟進垃圾桶、刪掉,或換了帳號,就重新找。
   ({String? account, String id})? _folder;
+
+
+  /// 這一輪上傳時發現在垃圾桶裡的資料夾(每一輪開始時清掉)。同一輪的其他張不再去找資料夾:
+  /// 找的時候會建新的,要不要把舊的還原是使用者的決定。
+  String? _trashedThisRound;
 
   Future<String> _folderIn(CloudStore c) async {
     final who = account(), known = _folder;
@@ -378,16 +390,50 @@ class PhotoService {
       await _registerLocalFiles();
       await _deletePending(c);
       await _endCached(c);
+      // 照片資料夾在雲端硬碟的垃圾桶裡(設定頁的提示,記著發現時的那個資料夾或照片的編號):每一輪先看它
+      // 還在不在垃圾桶。不在了(還原了,或永久刪了)才拿掉提示,並且馬上對帳。還在的話這一輪不對帳:
+      // 對帳只會再發現一次,還要把每一張還原一遍。傳進新建的資料夾不算數:舊的那個還在垃圾桶裡。
+      _trashedThisRound = null;
+      final hint = await store.getSetting(Keys.photosFolderTrashed);
+      var stillTrashed = false;
+      if (hint != null) {
+        CloudFile? now;
+        var known = true;
+        try {
+          now = await c.metadata(hint);
+        } on CloudError catch (e) {
+          if (e.kind == 'network') rethrow;
+          known = false; // 問不到(例如權限):提示留著,這一輪當成還在垃圾桶
+        }
+        if (known && (now == null || !now.trashed)) {
+          await store.setSetting(Keys.photosFolderTrashed, null);
+          _compareAsked = true;
+          AppLog.info('photo.folder_back');
+        } else {
+          stillTrashed = true;
+        }
+      }
+      String? trashedId;
       // 在上傳之前:雲端空間滿了的時候上傳會失敗,沒人用的照片還是要能清掉。
       // ★ 對帳出錯不能擋住上傳:當天沒對完會一直重試,照片就永遠傳不上去。
-      try {
-        await _compareWithCloud(c);
-      } catch (e) {
-        AppLog.warn('photo.compare_failed', {'type': e is CloudError ? e.kind : e.runtimeType.toString()});
+      if (!stillTrashed) {
+        try {
+          await _compareWithCloud(c);
+        } catch (e) {
+          if (e is _FolderTrashedError) trashedId = e.id;
+          AppLog.warn('photo.compare_failed', {'type': e is CloudError ? e.kind : e.runtimeType.toString()});
+        }
       }
-      if (!await cloudEnabled()) return;
-      await _freeUploaded(c);
-      await _uploadPending(c);
+      if (trashedId != null) await store.setSetting(Keys.photosFolderTrashed, trashedId);
+      if (await cloudEnabled()) {
+        await _freeUploaded(c);
+        try {
+          await _uploadPending(c);
+        } on _FolderTrashedError catch (e) {
+          if (!stillTrashed) trashedId ??= e.id;
+        }
+      }
+      if (trashedId != null) await store.setSetting(Keys.photosFolderTrashed, trashedId);
     } catch (e) {
       AppLog.warn('photo.cloud_failed', {'type': e.runtimeType.toString()});
     }
@@ -534,13 +580,12 @@ class PhotoService {
       AppLog.info('photo.compare_skipped');
       return;
     }
-    final alsoUsed = await alsoInUse(c);
     // 不只看手機的時鐘(Store.cloudAgeNow):時鐘快了的手機會把剛上傳的照片當成很久以前的。
     final before = DateTime.fromMillisecondsSinceEpoch(await store.cloudAgeNow()).subtract(Timing.cloudUnusedKeep);
     var cleared = 0, restored = 0, again = 0, missing = 0;
     final used = await store.photosInUse();
     for (final MapEntry(key: id, value: copies) in live.entries) {
-      if (used.containsKey(id) || alsoUsed.contains(id)) continue;
+      if (used.containsKey(id)) continue;
       for (final f in copies) {
         if (f.createdAt == null || f.createdAt!.isAfter(before)) continue;
         if (f.props.containsKey(clearedMark)) continue; // 丟過又出現在這裡:使用者撿回來的
@@ -571,17 +616,23 @@ class PhotoService {
         continue;
       }
       if (trashed[id] case final there?) {
-        // 整個資料夾被丟進垃圾桶的,只還原檔案沒有用(或被拒絕):當成雲端沒有。
+        var stillTrashed = false;
         try {
           await c.setTrashed(there.id, false);
-          if ((await c.metadata(there.id))?.trashed == false) {
+          final now = await c.metadata(there.id);
+          if (now?.trashed == false) {
             restored++;
             continue;
           }
+          stillTrashed = now != null;
         } on CloudError catch (e) {
+          // 被拒絕(例如權限不足):當成雲端沒有。
           if (e.kind == 'network') rethrow;
           AppLog.warn('photo.one_failed', {'kind': e.kind});
         }
+        // 還原了還在垃圾桶:它是跟著整個資料夾進去的,只有使用者能把資料夾還原。停下來告訴使用者,
+        // 不自己另外傳一份;今天也不算對完。
+        if (stillTrashed) throw _FolderTrashedError(there.id);
       }
       final row = await _row(id);
       final own = await _localFile(id), cached = await _cachedFile(id);
@@ -599,6 +650,8 @@ class PhotoService {
     }
     await store.setSetting(Keys.photosMissing, missing == 0 ? null : '$missing');
     await store.setSetting(Keys.photosComparedDay, today);
+    // 對帳做完、沒發現資料夾在垃圾桶裡。
+    await store.setSetting(Keys.photosFolderTrashed, null);
     AppLog.info('photo.compared', {'cleared': cleared, 'restored': restored, 'again': again, 'missing': missing});
   }
 
@@ -663,10 +716,14 @@ class PhotoService {
       await _freeLocal(row.id, uploaded.md5);
   }
 
-  /// 傳到「照片」資料夾。記下的資料夾編號已經不能用(被永久刪掉、或被丟進垃圾桶,放進去的也跟著在
-  /// 垃圾桶裡),就重新找(找不到會建新的)再傳一次,不讓這一輪因此失敗。重新找的也不能用才停下來。
+  /// 傳到「照片」資料夾。
+  ///
+  /// - 記下的資料夾被永久刪掉了:重新找(找不到會建新的)再傳一次,不讓這一輪因此失敗。
+  /// - 傳上去的在垃圾桶裡:資料夾被丟進垃圾桶了,放進去的也跟著在垃圾桶裡。那一份刪掉,這一輪停下來
+  ///   ([folderTrashedMessage]):裡面的照片只剩那裡的一份,要讓使用者決定要不要還原。下一輪重新找資料夾。
   Future<CloudFile> _uploadInFolder(CloudStore c, String name, List<int> bytes) async {
     for (var attempt = 0;; attempt++) {
+      if (_trashedThisRound case final id?) throw _FolderTrashedError(id);
       final folder = await _folderIn(c);
       final CloudFile uploaded;
       try {
@@ -683,7 +740,8 @@ class PhotoService {
       // 放錯地方的那一份不算傳上去。
       await _drop(c, uploaded.id);
       AppLog.warn('photo.folder_trashed');
-      if (attempt > 0) throw const CloudError(_folderTrashed, '「媽媽記副食品」資料夾在雲端硬碟的垃圾桶裡');
+      _trashedThisRound = folder;
+      throw _FolderTrashedError(folder);
     }
   }
 
