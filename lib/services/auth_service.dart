@@ -283,9 +283,14 @@ class AuthService extends ChangeNotifier {
     return user;
   }
 
+  /// 讓 Google 登出最多等多久:它卡住的話,登出(與擋住畫面的清除、下次開 App 接著清)跟著卡住。
+  /// 帳號與通行證是我們自己清的,等不到也照樣登出。測試會改短。
+  @visibleForTesting
+  static Duration signOutTimeout = const Duration(seconds: 10);
+
   Future<void> signOut() async {
     try {
-      if (_googleConfigured) await _signIn.signOut();
+      if (_googleConfigured) await _signIn.signOut().timeout(signOutTimeout);
     } catch (e) {
       AppLog.warn('auth.signout_failed', {'type': e.runtimeType.toString()});
     } finally {

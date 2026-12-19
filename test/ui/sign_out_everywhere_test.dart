@@ -9,6 +9,8 @@ import 'package:google_sign_in_platform_interface/google_sign_in_platform_interf
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:mama_fufood/core/text.dart';
+import 'package:mama_fufood/core/time.dart';
+import 'package:mama_fufood/services/daily_check.dart';
 import 'package:mama_fufood/data/database.dart';
 import 'package:mama_fufood/data/store.dart';
 import 'package:mama_fufood/services/api_client.dart';
@@ -289,6 +291,47 @@ void main() {
       await tap(tester, find.text('刪除並登出'));
       await waitFor(tester, find.text('已登出所有裝置，這支手機上的資料已刪除'));
       expect(services.auth.state, AuthState.signedOut);
+    });
+  });
+
+  testWidgets('確認框開著的時候被要求強制更新：只登出、不刪，說要先更新（不是登入過期）', (tester) async {
+    await run(tester, (services) async {
+      await pick(tester, '登出');
+      await waitFor(tester, find.text('紀錄沒有同步到雲端'));
+      // 不放進 runAsync:App 自己的資料庫工作在假時間裡排隊,兩邊會互等。
+      var flagged = false;
+      unawaited(() async {
+        await services.store.setSetting(CheckKeys.forceMin, '99.0.0');
+        await services.store.setSetting(CheckKeys.forceAt, '${TimeRules.now().millisecondsSinceEpoch}');
+        flagged = true;
+      }());
+      for (var i = 0; i < 100 && !flagged; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(flagged, isTrue);
+      await tap(tester, find.text('刪除並登出'));
+      await waitFor(tester, find.text('需要先更新 App，這次登出不會刪除手機上的資料。'));
+      expect(find.textContaining('登入已過期'), findsNothing);
+      expect(services.auth.state, AuthState.signedOut);
+      expect(await babies(tester, services), 1);
+    });
+  });
+
+  testWidgets('登出所有裝置：撤銷的這段時間也算在登出（不能開始匯入、匯出）；撤銷失敗就放開', (tester) async {
+    late Services current;
+    final during = <bool>[];
+    answer = () {
+      during.add(current.signingOut.value);
+      return http.Response.bytes(utf8.encode(jsonEncode({'code': 'not_ready', 'error': '暫時無法處理，請稍後再試'})), 503);
+    };
+    await run(tester, (services) async {
+      current = services;
+      await pick(tester, '登出所有裝置');
+      await tap(tester, find.widgetWithText(FilledButton, '登出所有裝置'));
+      await waitFor(tester, find.textContaining('沒有登出'));
+      expect(during, [true], reason: '撤銷送出去的時候已經擋住了');
+      expect(services.signingOut.value, isFalse, reason: '撤銷失敗就放開');
     });
   });
 

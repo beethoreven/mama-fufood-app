@@ -250,7 +250,11 @@ void main() {
     final dropQueue = s.auth.onSignedOut;
     s.auth.onSignedOut = () async {
       events.add('signed_out');
-      // 登出到刪除之間:各種觸發都來一次。
+      // 登出到刪除之間:把同步開關打開、綁回帳號(不然開關關著,不跑也證明不了什麼),各種觸發都來一次。
+      // 這時沒登入也拿得到雲端(debugCloudEvenSignedOut),所以能擋下它們的只有握住。
+      await s.store.setSetting(Keys.syncRecords, '1');
+      await s.store.setSetting(Keys.syncPhotos, '1');
+      await s.store.setSetting(SyncKeys.account, 'u1');
       s.sync.debugForgetLastAttempt();
       s.sync.onForeground();
       s.sync.requestSoon();
@@ -377,12 +381,43 @@ void main() {
     addTearDown(reopened.sync.dispose);
     await reopened.prepare();
     expect(await store.getSetting(Keys.clearing), '1');
+    // 開關打開、沒登入也拿得到雲端:能擋下同步與照片的只有握住。
     reopened.debugCloudEvenSignedOut = true;
+    await store.setSetting(Keys.syncRecords, '1');
+    await store.setSetting(Keys.syncPhotos, '1');
     final ops = cloud.ops;
     await reopened.sync.syncNow(reason: 'test');
     await reopened.photos.processCloud();
     expect(cloud.ops, ops, reason: '同步維持握住');
     await expectLater(reopened.auth.signIn(), throwsA(isA<SignInBlocked>()));
+  });
+
+  test('讓 Google 登出卡住：清除照樣做完；下次開 App 接著清也不會卡在啟動畫面', () async {
+    AuthService.signOutTimeout = const Duration(milliseconds: 100);
+    addTearDown(() => AuthService.signOutTimeout = const Duration(seconds: 10));
+    final (s, _) = await syncedPhone();
+    GoogleSignInPlatform.instance = _NeverSignsOut();
+    await s.holdCloud();
+    await s.signOutAndClear().timeout(const Duration(seconds: 5));
+    expect(await s.store.babies(), isEmpty);
+    expect(await s.store.getSetting(Keys.clearing), isNull);
+
+    // 上次清到一半被關掉(帳號還在):開 App 接著清,Google 登出卡住也照樣做完。
+    final again = await phone();
+    await again.store.addBaby('小寶');
+    await again.store.setSetting(Keys.clearing, '1');
+    final store = again.store;
+    final reopened = Services.forTest(
+      store: store,
+      diagnostics: Diagnostics(store)..noBackupDir = again.diagnostics.noBackupDir,
+      package: PackageInfo(appName: 'x', packageName: 'x', version: '1.0.0', buildNumber: '1000'),
+      passDir: again.diagnostics.noBackupDir,
+      googleConfigured: true,
+    )..debugCloud = () => cloud;
+    addTearDown(reopened.sync.dispose);
+    await reopened.prepare().timeout(const Duration(seconds: 5));
+    expect(reopened.auth.state, AuthState.signedOut);
+    expect(await store.babies(), isEmpty);
   });
 
   test('開 App 時 Google 登入套件卡住：不會停在啟動畫面', () async {
@@ -522,4 +557,9 @@ class _Google extends GoogleSignInPlatform with MockPlatformInterfaceMixin {
 class _HangingGoogle extends _Google {
   @override
   Future<void> init(InitParameters params) => Completer<void>().future;
+}
+
+class _NeverSignsOut extends _Google {
+  @override
+  Future<void> signOut(SignOutParams params) => Completer<void>().future;
 }

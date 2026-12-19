@@ -118,16 +118,16 @@ Future<bool> signOutFlow(BuildContext context, Services services,
     if (!go) return false;
     // 確認框開著的時候,登入可能過期了、通行證可能被撤銷了(不是這次「登出所有裝置」撤銷的),或是被要求
     // 強制更新:這些都不是使用者要的刪除,改成只登出、不刪。
-    if ((!everywhere && services.auth.state != AuthState.signedIn) || await services.check.forceUpdate() != null) {
+    final forced = await services.check.forceUpdate() != null;
+    if (forced || (!everywhere && services.auth.state != AuthState.signedIn)) {
       await services.auth.signOut();
-      AppLog.info('auth.signed_out_kept', {'late': true});
-      say(_expiredKeeps, seconds: 8);
+      AppLog.info('auth.signed_out_kept', {'late': true, 'forced': forced});
+      say(forced ? '需要先更新 App，這次登出不會刪除手機上的資料。' : _expiredKeeps, seconds: 8);
       return false;
     }
     clearing = true;
-    if (!context.mounted) return false;
     var failed = false;
-    await _blocking(context, '正在登出並刪除手機上的資料…', () async {
+    Future<void> clear() async {
       try {
         await services.signOutAndClear();
       } catch (e, st) {
@@ -135,7 +135,10 @@ Future<bool> signOutFlow(BuildContext context, Services services,
         AppLog.error('auth.clear_failed', e, st);
         failed = true;
       }
-    });
+    }
+
+    // 使用者已經確認了:這一頁不在了也照樣清(只是沒有擋住畫面的進度框),不能停在握住的狀態。
+    context.mounted ? await _blocking(context, '正在登出並刪除手機上的資料…', clear) : await clear();
     say(failed
         ? '已登出，但手機上的資料還沒刪完；下次開啟 App 時會接著刪除。'
         : everywhere
@@ -243,23 +246,28 @@ Future<bool> signOutEverywhere(BuildContext context, Services services, {VoidCal
           '在那一步取消的話，資料留在這支手機上，但要重新登入。',
       ok: '登出所有裝置');
   if (!ok || !context.mounted) return false;
-  // 撤銷之前先看:撤銷之後就一定要登出。
+  // 撤銷之前先看:撤銷之後就一定要登出。撤銷的這段時間也算在登出:不能開始新的匯入、匯出。
   if (await services.busyForSignOut()) {
     if (context.mounted) toast(context, '正在匯出、匯入、同步或登出，請等它完成再登出');
     return false;
   }
+  services.signingOut.value = true;
   try {
-    await services.api.revokeAllSessions();
-  } on ApiError catch (e) {
-    if (context.mounted) toast(context, '沒有登出：${e.message}');
-    return false;
-  } on NotSignedIn {
-    if (context.mounted) toast(context, '登入已過期，請先重新登入再試');
-    return false;
+    try {
+      await services.api.revokeAllSessions();
+    } on ApiError catch (e) {
+      if (context.mounted) toast(context, '沒有登出：${e.message}');
+      return false;
+    } on NotSignedIn {
+      if (context.mounted) toast(context, '登入已過期，請先重新登入再試');
+      return false;
+    }
+    AppLog.info('auth.signed_out_everywhere');
+    if (!context.mounted) return false;
+    return await signOutFlow(context, services, everywhere: true, openExport: openExport);
+  } finally {
+    services.signingOut.value = false;
   }
-  AppLog.info('auth.signed_out_everywhere');
-  if (!context.mounted) return false;
-  return signOutFlow(context, services, everywhere: true, openExport: openExport);
 }
 
 /// 按登入沒有成功時給使用者看的說明。
