@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -37,9 +38,25 @@ class ExportResult {
   final int photos;
 }
 
+/// 不加密匯出的結果。[missing]:只在雲端、這支手機拿不到,沒有放進去的照片張數。
+class PlainExportResult {
+  const PlainExportResult(
+      {required this.fileName, required this.babies, required this.records, required this.photos, required this.missing});
+
+  /// 建議的檔名(使用者在存檔畫面可以改)。
+  final String fileName;
+  final int babies;
+  final int records;
+  final int photos;
+  final int missing;
+}
+
 /// 匯出:
 /// 一個檔包含這支手機上的全部寶寶;整份加密(包含照片);存到使用者自己的雲端硬碟
 /// 「媽媽記副食品」資料夾。沒有任何紀錄也可以匯出(裡面有設定)。
+///
+/// 另有不加密匯出([runPlain],畫面上不直接顯示的入口):同樣的內容不加密、不綁帳號,存到使用者選的位置;
+/// 暫存的 zip 一律刪掉。App 只在這個入口寫出不加密的匯出檔。
 class ExportService {
   ExportService({required this.store, required this.photos, required this.appVersion, this.patience = Patience.new});
 
@@ -53,10 +70,14 @@ class ExportService {
   static const folder = ['媽媽記副食品'];
 
   /// 檔名不放寶寶名稱(外流時會洩漏名字),時間用手機當地時間。
-  static String fileName(DateTime local) {
+  static String fileName(DateTime local) => '媽媽記副食品_匯出_${_stamp(local)}.mff';
+
+  /// 不加密匯出的建議檔名:同樣的規則,標明「不加密」,副檔名是 .zip。
+  static String plainFileName(DateTime local) => '媽媽記副食品_不加密_${_stamp(local)}.zip';
+
+  static String _stamp(DateTime local) {
     String two(int v) => v.toString().padLeft(2, '0');
-    return '媽媽記副食品_匯出_${local.year}${two(local.month)}${two(local.day)}_'
-        '${two(local.hour)}${two(local.minute)}${two(local.second)}.mff';
+    return '${local.year}${two(local.month)}${two(local.day)}_${two(local.hour)}${two(local.minute)}${two(local.second)}';
   }
 
   /// 組出 data.json(不含已刪除的紀錄;不認得的食材或單位照樣匯出)。
@@ -89,45 +110,129 @@ class ExportService {
     };
   }
 
-  Future<ExportResult> run(CloudStore cloud, {void Function(String step)? progress}) async {
+  Future<Directory> _workDir() async {
     final tmp = Directory(p.join((await getTemporaryDirectory()).path, '${CacheLeftovers.exportPrefix}${DateTime.now().millisecondsSinceEpoch}'));
     await tmp.create(recursive: true);
+    return tmp;
+  }
+
+  /// 只在雲端的照片估計的大小(長邊 1280、品質 80 的 JPEG 多半比這小)。
+  static const _roughPhotoBytes = 600 * 1024;
+
+  /// 不加密匯出製作時手機上大約需要的空間:暫存的 zip,加上存檔時覆蓋既有檔案的話,存檔外掛先另存的一份。
+  /// 只在雲端的照片用 [_roughPhotoBytes] 估計。
+  Future<int> roomNeededPlain() async {
+    final data = await buildData();
+    var bytes = 1024 * 1024 + utf8.encode(jsonEncode(data)).length;
+    for (final b in data['babies'] as List) {
+      for (final r in (b as Map)['records'] as List) {
+        for (final path in (r as Map)['photos'] as List) {
+          bytes += await photos.phoneBytes(_photoId(path as String)) ?? _roughPhotoBytes;
+        }
+      }
+    }
+    return 2 * bytes;
+  }
+
+  /// 整理資料、收齊照片,做成匯出檔裡面的那個 zip(data.json 與 photos/{UUID}.jpg)。
+  ///
+  /// - [skipUnreachable] = false(一般匯出):任何一張照片拿不到,整份匯出失敗(備份要嘛完整、要嘛不做)。
+  /// - [skipUnreachable] = true(不加密匯出):這支手機拿不到的照片(沒登入、沒有權限、雲端找不到)不放進去,
+  ///   也從 data.json 的紀錄裡拿掉:匯入時 data.json 提到的照片一定要在 zip 裡,不然整份不收。
+  ///   斷線等到放棄、手機寫不進去,一樣整份失敗。
+  ///
+  /// data.json 在照片之後才寫:要先知道哪些照片沒放進來。
+  Future<_Packed> _pack(Directory tmp, {required bool skipUnreachable, void Function(String step)? progress}) async {
+    progress?.call('整理資料');
+    final data = await buildData();
+    // 不重複(格式上一張照片只屬於一筆紀錄,這裡再保險一次):同時下載同一張會寫同一個檔案。
+    final photoIds = {
+      for (final b in data['babies'] as List)
+        for (final r in (b as Map)['records'] as List)
+          for (final path in (r as Map)['photos'] as List) _photoId(path as String),
+    }.toList();
+    final zipFile = File(p.join(tmp.path, 'data.zip'));
+    final encoder = ZipFileEncoder()..create(zipFile.path);
+    final missing = <String>{};
+    var done = 0;
+    void tell() => progress?.call('整理照片 $done／${photoIds.length}');
+    final inTurn = OneAtATime();
+    tell();
+    try {
+      // 照片只在雲端時先下載,斷線會等恢復再試。
+      // 同時下載好幾張:一張才幾百 KB,一張接一張的話,時間大多花在等雲端回覆。
+      await together(photoIds, TransferSpec.photosAtOnce, (id) async {
+        void waiting() => progress?.call('網路中斷，等恢復後接著下載照片（已完成 $done／${photoIds.length}）');
+        final List<int>? bytes;
+        if (skipUnreachable) {
+          bytes = await photos.bytesIfReachable(id, patience: patience(), waiting: waiting);
+          if (bytes == null) {
+            missing.add(id);
+            done++;
+            tell();
+            return;
+          }
+        } else {
+          bytes = await photos.bytesOf(id, patience: patience(), waiting: waiting);
+          if (bytes == null) throw const ExportProblem('有照片無法從雲端下載，這次沒有匯出。請確認網路後再試。');
+        }
+        final f = File(p.join(tmp.path, '$id.jpg'));
+        await f.writeAsBytes(bytes);
+        // ★ 放進壓縮檔一定要一張一張來,同時寫會互相蓋壞。
+        await inTurn(() => encoder.addFile(f, 'photos/$id.jpg', ZipFileEncoder.store));
+        await f.delete();
+        done++;
+        tell();
+      });
+      if (missing.isNotEmpty) {
+        for (final b in data['babies'] as List) {
+          for (final r in (b as Map)['records'] as List) {
+            final record = r as Map;
+            record['photos'] = [for (final path in record['photos'] as List) if (!missing.contains(_photoId(path as String))) path];
+          }
+        }
+      }
+      encoder.addArchiveFile(ArchiveFile.string('data.json', jsonEncode(data)));
+    } finally {
+      await encoder.close(); // 這時候沒有人還在寫了
+    }
+    final babies = data['babies'] as List;
+    return _Packed(
+      zip: zipFile,
+      babies: babies.length,
+      records: babies.fold<int>(0, (n, b) => n + ((b as Map)['records'] as List).length),
+      photoIds: [for (final id in photoIds) if (!missing.contains(id)) id],
+      missing: missing.length,
+    );
+  }
+
+  static String _photoId(String path) => RegExp(r'photos/(.+)\.jpg').firstMatch(path)!.group(1)!;
+
+  /// 打開做好的 zip 檢查:data.json 讀得懂、紀錄筆數一樣、每張照片都在。回傳寶寶個數。
+  static Future<int> _verify(File zip, _Packed packed) async {
+    final archive = ZipDecoder().decodeStream(InputFileStream(zip.path));
+    try {
+      final dataEntry = archive.findFile('data.json');
+      if (dataEntry == null) throw const _VerifyFailed();
+      final parsed = ExportFormat.parse((jsonDecode(utf8.decode(dataEntry.readBytes()!)) as Map).cast<String, Object?>());
+      final records = parsed.babies.fold<int>(0, (n, b) => n + b.records.length);
+      if (records != packed.records) throw const _VerifyFailed();
+      for (final id in packed.photoIds) {
+        final entry = archive.findFile('photos/$id.jpg');
+        if (entry == null || entry.size == 0) throw const _VerifyFailed();
+      }
+      if (archive.where((e) => e.name.startsWith('photos/')).length != packed.photoIds.length) throw const _VerifyFailed();
+      return parsed.babies.length;
+    } finally {
+      await archive.clear();
+    }
+  }
+
+  Future<ExportResult> run(CloudStore cloud, {void Function(String step)? progress}) async {
+    final tmp = await _workDir();
     String? uploadedId;
     try {
-      progress?.call('整理資料');
-      final data = await buildData();
-      // 不重複(格式上一張照片只屬於一筆紀錄,這裡再保險一次):同時下載同一張會寫同一個檔案。
-      final photoIds = {
-        for (final b in data['babies'] as List)
-          for (final r in (b as Map)['records'] as List)
-            for (final path in (r as Map)['photos'] as List) RegExp(r'photos/(.+)\.jpg').firstMatch(path as String)!.group(1)!,
-      }.toList();
-      final zipFile = File(p.join(tmp.path, 'data.zip'));
-      final encoder = ZipFileEncoder()..create(zipFile.path);
-      encoder.addArchiveFile(ArchiveFile.string('data.json', jsonEncode(data)));
-      var done = 0;
-      void tell() => progress?.call('整理照片 $done／${photoIds.length}');
-      final inTurn = OneAtATime();
-      tell();
-      try {
-        // 照片只在雲端時先下載,斷線會等恢復再試;任何一張還是失敗,整份匯出失敗(備份要嘛完整、要嘛不做)。
-        // 同時下載好幾張:一張才幾百 KB,一張接一張的話,時間大多花在等雲端回覆。
-        await together(photoIds, TransferSpec.photosAtOnce, (id) async {
-          final bytes = await photos.bytesOf(id,
-              patience: patience(),
-              waiting: () => progress?.call('網路中斷，等恢復後接著下載照片（已完成 $done／${photoIds.length}）'));
-          if (bytes == null) throw const ExportProblem('有照片無法從雲端下載，這次沒有匯出。請確認網路後再試。');
-          final f = File(p.join(tmp.path, '$id.jpg'));
-          await f.writeAsBytes(bytes);
-          // ★ 放進壓縮檔一定要一張一張來,同時寫會互相蓋壞。
-          await inTurn(() => encoder.addFile(f, 'photos/$id.jpg', ZipFileEncoder.store));
-          await f.delete();
-          done++;
-          tell();
-        });
-      } finally {
-        await encoder.close(); // 這時候沒有人還在寫了
-      }
+      final packed = await _pack(tmp, skipUnreachable: false, progress: progress);
 
       progress?.call('加密');
       void waiting() => progress?.call('網路中斷，等恢復後接著做');
@@ -140,7 +245,7 @@ class ExportService {
         noncePrefix: base64.encode(MffCrypto.randomBytes(8)),
       );
       final mff = File(p.join(tmp.path, 'out.mff'));
-      await MffCrypto.encryptFile(plain: zipFile, out: mff, header: header, key: key.bytes, progress: _transferStep('加密', progress));
+      await MffCrypto.encryptFile(plain: packed.zip, out: mff, header: header, key: key.bytes, progress: _transferStep('加密', progress));
 
       progress?.call('上傳到雲端硬碟');
       final name = fileName(DateTime.now());
@@ -156,20 +261,9 @@ class ExportService {
       await cloud.downloadLarge(uploaded.id, back, progress: _transferStep('讀回來檢查', progress), patience: patience());
       final backZip = File(p.join(tmp.path, 'back.zip'));
       await MffCrypto.decryptFile(mff: back, out: backZip, key: key.bytes);
-      final archive = ZipDecoder().decodeStream(InputFileStream(backZip.path));
-      final dataEntry = archive.findFile('data.json');
-      if (dataEntry == null) throw const _VerifyFailed();
-      final parsed = ExportFormat.parse((jsonDecode(utf8.decode(dataEntry.readBytes()!)) as Map).cast<String, Object?>());
-      final records = parsed.babies.fold<int>(0, (n, b) => n + b.records.length);
-      final expected = (data['babies'] as List).fold<int>(0, (n, b) => n + ((b as Map)['records'] as List).length);
-      if (records != expected) throw const _VerifyFailed();
-      for (final id in photoIds) {
-        final entry = archive.findFile('photos/$id.jpg');
-        if (entry == null || entry.size == 0) throw const _VerifyFailed();
-      }
-      await archive.clear();
-      AppLog.info('export.ok', {'babies': parsed.babies.length, 'records': records, 'photos': photoIds.length});
-      return ExportResult(fileName: name, babies: parsed.babies.length, records: records, photos: photoIds.length);
+      final babies = await _verify(backZip, packed);
+      AppLog.info('export.ok', {'babies': babies, 'records': packed.records, 'photos': packed.photoIds.length});
+      return ExportResult(fileName: name, babies: babies, records: packed.records, photos: packed.photoIds.length);
     } on _VerifyFailed {
       AppLog.warn('export.verify_failed');
       if (uploadedId != null) await cloud.delete(uploadedId);
@@ -188,6 +282,58 @@ class ExportService {
       if (await tmp.exists()) await tmp.delete(recursive: true);
     }
   }
+
+  /// 不加密匯出:做出跟一般匯出檔裡面一樣的 zip(同樣的 data.json、照片資料夾與格式版本),不加密、
+  /// 不綁任何帳號,由 [save] 讓使用者選地方存([save] 回傳 null 是使用者取消:回傳 null,沒有存檔)。
+  ///
+  /// 不需要登入:不讀金鑰、不碰雲端硬碟的資料夾、不上傳。只在雲端、這支手機拿不到的照片不放進去
+  /// ([PlainExportResult.missing]);拿得到的照一般匯出的耐心下載。
+  ///
+  /// ★ 暫存的 zip 是任何人都讀得懂的完整資料:成功、失敗、取消都在這裡刪掉;中途被關掉留下的,
+  ///   開 App 時由 [CacheLeftovers.sweep] 清掉(資料夾名稱以 [CacheLeftovers.exportPrefix] 開頭)。
+  Future<PlainExportResult?> runPlain(
+      {required Future<Uri?> Function(File zip, String fileName) save, void Function(String step)? progress}) async {
+    final tmp = await _workDir();
+    try {
+      final packed = await _pack(tmp, skipUnreachable: true, progress: progress);
+      progress?.call('檢查');
+      final babies = await _verify(packed.zip, packed);
+      progress?.call('選擇存放的位置');
+      final name = plainFileName(DateTime.now());
+      if (await save(packed.zip, name) == null) return null;
+      AppLog.info('export.plain_done',
+          {'babies': babies, 'records': packed.records, 'photos': packed.photoIds.length, 'missing': packed.missing});
+      return PlainExportResult(
+          fileName: name, babies: babies, records: packed.records, photos: packed.photoIds.length, missing: packed.missing);
+    } on _VerifyFailed {
+      AppLog.warn('export.verify_failed');
+      throw const ExportProblem('匯出沒有成功，請再試一次。');
+    } on CloudError catch (e) {
+      // 拿不到的照片已經略過了;到這裡的是斷線(或雲端一直忙)等到放棄,或正在登出。
+      if (e.mayRecover) throw const ExportProblem('有照片無法從雲端下載，這次沒有匯出。請確認網路後再試。');
+      throw ExportProblem(e.message);
+    } on TimeoutException {
+      throw const ExportProblem('有照片無法從雲端下載，這次沒有匯出。請確認網路後再試。');
+    } on FileSystemException {
+      throw const ExportProblem('手機的空間不足或寫不進去，這次沒有匯出。請清出一些空間再試。');
+    } finally {
+      if (await tmp.exists()) await tmp.delete(recursive: true);
+    }
+  }
+}
+
+class _Packed {
+  const _Packed({required this.zip, required this.babies, required this.records, required this.photoIds, required this.missing});
+
+  final File zip;
+  final int babies;
+  final int records;
+
+  /// 放進 zip 的照片。
+  final List<String> photoIds;
+
+  /// 拿不到、沒放進去的照片張數。
+  final int missing;
 }
 
 /// 把傳了多少變成畫面上的文字,文字有變才回報。

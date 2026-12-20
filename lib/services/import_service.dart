@@ -50,7 +50,9 @@ class ImportPlan {
   final Directory dir;
   final ParsedExport parsed;
   final List<BabyMatch> matches;
-  final MffHeader header;
+
+  /// 加密匯出檔的檔頭;不加密的匯出檔沒有(null)。
+  final MffHeader? header;
 
   List<BabyMatch> get conflicts => matches.where((m) => m.conflict).toList();
 }
@@ -63,8 +65,14 @@ class ImportSummary {
   final int skipped;
 }
 
+/// 選到的檔案是哪一種:加密的匯出檔(開頭是 MAMAFF 的檔頭)、不加密的匯出檔(zip)、其他。
+enum ImportKind { encrypted, plain, other }
+
 /// 匯入。檢查有固定的順序,
 /// 任何一步不通過,整份不匯入,並說明原因。
+///
+/// 不加密的匯出檔(zip,沒有檔頭)只在呼叫的一方明確說使用者確認過([prepare] 的 plainApproved)時才收;
+/// 不用登入、不找金鑰,解開之後的檢查與加密檔完全相同。
 class ImportService {
   ImportService({required this.store, required this.photos, required this.api, required this.appVersion});
 
@@ -83,6 +91,22 @@ class ImportService {
     return 0;
   }
 
+  /// 不加密的匯出檔需要先確認(對話框);沒有確認就匯入時的訊息。
+  static const plainNotApproved = '這是不加密的匯出檔，需要先確認才能匯入';
+
+  /// 看檔案的開頭:讀得到匯出檔的檔頭是加密的,zip 的開頭是不加密的,其他的交給 [checkFile] 拒絕。
+  Future<ImportKind> kindOf(File file) async {
+    if (await MffCrypto.readHeader(file) != null) return ImportKind.encrypted;
+    final raf = await file.open();
+    try {
+      final head = await raf.read(4);
+      if (head.length == 4 && head[0] == 0x50 && head[1] == 0x4b && head[2] == 0x03 && head[3] == 0x04) return ImportKind.plain;
+    } finally {
+      await raf.close();
+    }
+    return ImportKind.other;
+  }
+
   /// 第 1~2 步:不用登入就能檢查的部分。
   Future<MffHeader> checkFile(File file) async {
     final parsed = await MffCrypto.readHeader(file);
@@ -96,26 +120,37 @@ class ImportService {
   }
 
   /// 第 3~7 步:找金鑰、解密、解壓縮、(必要時)轉換格式、檢查內容。
-  Future<ImportPlan> prepare(File file, CloudStore cloud, {void Function(String step)? progress}) async {
-    final header = await checkFile(file);
+  ///
+  /// 不加密的匯出檔:[plainApproved] 不是 true 就拒絕([plainNotApproved]);確認過的不用 [cloud]
+  /// (不用登入),直接從解壓縮開始。加密的匯出檔一定要給 [cloud]。
+  Future<ImportPlan> prepare(File file, CloudStore? cloud, {bool plainApproved = false, void Function(String step)? progress}) async {
+    final plain = await kindOf(file) == ImportKind.plain;
+    if (plain && !plainApproved) throw const ImportProblem(plainNotApproved);
+    final header = plain ? null : await checkFile(file);
     final dir = Directory(p.join((await getTemporaryDirectory()).path, '${CacheLeftovers.importPrefix}${DateTime.now().millisecondsSinceEpoch}'));
     await dir.create(recursive: true);
     try {
-      progress?.call('讀取金鑰');
-      ExportKey? key;
-      try {
-        key = await ExportKeys(cloud).find(header.keyId);
-      } on CloudError catch (e) {
-        throw ImportProblem(e.message);
-      }
-      if (key == null) throw const ImportProblem('請用匯出這個檔案時的 Google 帳號登入，才能匯入。');
+      final File zip;
+      if (header == null) {
+        zip = file; // 使用者選的檔案本身:讀完不能刪(選擇器複製的那一份由呼叫的一方處理)
+      } else {
+        if (cloud == null) throw const ImportProblem('請用匯出這個檔案時的 Google 帳號登入，才能匯入。');
+        progress?.call('讀取金鑰');
+        ExportKey? key;
+        try {
+          key = await ExportKeys(cloud).find(header.keyId);
+        } on CloudError catch (e) {
+          throw ImportProblem(e.message);
+        }
+        if (key == null) throw const ImportProblem('請用匯出這個檔案時的 Google 帳號登入，才能匯入。');
 
-      progress?.call('解密');
-      final zip = File(p.join(dir.path, 'data.zip'));
-      try {
-        await MffCrypto.decryptFile(mff: file, out: zip, key: key.bytes);
-      } on MffCorrupted {
-        throw const ImportProblem('檔案損壞或被修改過，無法匯入。');
+        progress?.call('解密');
+        zip = File(p.join(dir.path, 'data.zip'));
+        try {
+          await MffCrypto.decryptFile(mff: file, out: zip, key: key.bytes);
+        } on MffCorrupted {
+          throw const ImportProblem('檔案損壞或被修改過，無法匯入。');
+        }
       }
 
       progress?.call('檢查內容');
@@ -148,7 +183,7 @@ class ImportService {
         await out.close();
       }
       await archive.clear();
-      await zip.delete();
+      if (header != null) await zip.delete(); // 解密出來的暫存
 
       final matches = await _match(parsed);
       final localNames = {for (final b in await store.babies()) b.name};

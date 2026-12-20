@@ -294,12 +294,13 @@ void main() {
     expect(cached('mine').existsSync(), isFalse);
   });
 
-  test('選檔與匯出匯入留下的：開 App 全部清，其他時候只清超過 7 天的；別的檔案不動', () async {
+  test('選檔、存檔與匯出匯入留下的：開 App 全部清，其他時候只清超過 7 天的；別的檔案不動', () async {
     final tmp = '${root.path}/tmp';
     const uuid = '9d8e7f6a-5b4c-4d3e-8f2a-1b0c9d8e7f6a';
     final left = [
       File('$tmp/$uuid/IMG_1.jpg'),
       File('$tmp/file_picker/$uuid/a.mff'),
+      File('$tmp/file_picker_save/save123.tmp'),
       File('$tmp/photo_draft/x.jpg'),
       File('$tmp/export_1/data.zip'),
       File('$tmp/import_1/y.jpg'),

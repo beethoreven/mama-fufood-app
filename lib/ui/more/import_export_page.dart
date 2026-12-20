@@ -1,10 +1,12 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/log.dart';
+import '../../core/time.dart';
 import '../../data/store.dart';
 import '../../services/cache_leftovers.dart';
 import '../../services/export_service.dart';
@@ -16,18 +18,46 @@ import '../flows.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 
-/// 匯入/匯出。需要登入 Google 與雲端硬碟權限。
+/// 匯入/匯出。一般的匯出與匯入加密檔需要登入 Google 與雲端硬碟權限;不加密匯出(卡片下方空白處的入口)
+/// 與匯入不加密檔不用登入。
 class ImportExportPage extends ConsumerStatefulWidget {
   const ImportExportPage({super.key, this.exportOnly = false});
 
   /// 只顯示匯出(強制更新畫面用:匯入舊格式時會把紀錄送到後端轉換)。
   final bool exportOnly;
 
+  /// 卡片下方的空白點擊區(測試用)。
+  @visibleForTesting
+  static const blankKey = ValueKey('import_export_blank');
+
   @override
   ConsumerState<ImportExportPage> createState() => _ImportExportPageState();
 }
 
 class _ImportExportPageState extends ConsumerState<ImportExportPage> {
+  /// 不加密匯出的入口:卡片下方的空白處 10 秒內點 20 下才出現,只在這次留在這一頁時有效。
+  static const tapsNeeded = 20;
+  static const tapsWithin = Duration(seconds: 10);
+
+  /// 空白處最少的高度(畫面小、字放大時也點得到)。
+  static const _tapAreaMin = 160.0;
+
+  /// 酒紅色:淺色、深色主題的卡片上都看得清楚,配白字。
+  static const _wine = Color(0xFF7B1E2B);
+
+  /// 最近 [tapsNeeded] 次點空白處的時間(滑動視窗:第 1 下與第 20 下相差不到 [tapsWithin])。
+  final _taps = <DateTime>[];
+  var _plainShown = false;
+
+  void _tapBlank() {
+    if (_plainShown) return;
+    _taps.add(TimeRules.now());
+    if (_taps.length > tapsNeeded) _taps.removeAt(0);
+    if (_taps.length == tapsNeeded && _taps.last.difference(_taps.first) < tapsWithin) {
+      setState(() => _plainShown = true);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
@@ -38,50 +68,91 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
       valueListenable: transfer.step,
       builder: (context, step, _) {
         final busy = step != null;
-        return ListView(padding: const EdgeInsets.all(12), children: [
-          AppCard(
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('匯出', style: t.titleSmall),
-              const SizedBox(height: 6),
-              Text('把這支手機上全部寶寶的紀錄與照片，整份加密存到你的 Google 雲端硬碟「媽媽記副食品」資料夾。'
-                  '沒有紀錄也可以匯出（裡面有設定）。', style: t.bodyMedium),
-              const SizedBox(height: 6),
-              Text('匯出檔會整份加密（包含照片），只能用目前登入的 Google 帳號匯入。換了帳號就無法匯入，我們也無法幫你解開。',
-                  style: t.bodySmall!.copyWith(color: c.warn)),
-              const SizedBox(height: 12),
-              FilledButton.icon(onPressed: busy ? null : _export, icon: const Icon(Icons.upload_rounded), label: const Text('匯出')),
+        return CustomScrollView(slivers: [
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+            sliver: SliverList.list(children: [
+              AppCard(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text('匯出', style: t.titleSmall),
+                  const SizedBox(height: 6),
+                  Text('把這支手機上全部寶寶的紀錄與照片，整份加密存到你的 Google 雲端硬碟「媽媽記副食品」資料夾。'
+                      '沒有紀錄也可以匯出（裡面有設定）。', style: t.bodyMedium),
+                  const SizedBox(height: 6),
+                  Text('匯出檔會整份加密（包含照片），只能用目前登入的 Google 帳號匯入。換了帳號就無法匯入，我們也無法幫你解開。',
+                      style: t.bodySmall!.copyWith(color: c.warn)),
+                  const SizedBox(height: 12),
+                  FilledButton.icon(onPressed: busy ? null : _export, icon: const Icon(Icons.upload_rounded), label: const Text('匯出')),
+                ]),
+              ),
+              if (!widget.exportOnly) ...[
+                const SizedBox(height: 12),
+                AppCard(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text('匯入', style: t.titleSmall),
+                    const SizedBox(height: 6),
+                    Text('選一個本 App 的匯出檔（.mff）。要用匯出時的 Google 帳號登入。同名的寶寶如果資料不一樣，'
+                        '可以選保留手機上的資料或用匯入檔取代；不同名的寶寶會新增。', style: t.bodyMedium),
+                    const SizedBox(height: 6),
+                    Text('匯入前會先關閉「紀錄與雲端同步」與「照片存到雲端」。匯入完成後請自行重新開啟，App 會再處理與雲端資料的差異。',
+                        style: t.bodySmall!.copyWith(color: c.warn)),
+                    const SizedBox(height: 12),
+                    OutlinedButton.icon(onPressed: busy ? null : _import, icon: const Icon(Icons.download_rounded), label: const Text('匯入')),
+                  ]),
+                ),
+              ],
+              if (_plainShown) ...[
+                const SizedBox(height: 12),
+                AppCard(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text('不加密匯出', style: t.titleSmall),
+                    const SizedBox(height: 6),
+                    Text.rich(
+                        TextSpan(children: [
+                          const TextSpan(text: '把這支手機上全部寶寶的紀錄與照片，存成一個'),
+                          const TextSpan(text: '不加密', style: TextStyle(fontWeight: FontWeight.bold)),
+                          const TextSpan(text: '的檔案，存到你選的位置。'),
+                        ]),
+                        style: t.bodyMedium),
+                    const SizedBox(height: 6),
+                    Text(_plainWarning, style: t.bodySmall!.copyWith(color: c.warn)),
+                    const SizedBox(height: 12),
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(backgroundColor: _wine, foregroundColor: Colors.white),
+                      onPressed: busy ? null : _exportPlain,
+                      icon: const Icon(Icons.lock_open_rounded),
+                      label: const Text('不加密匯出'),
+                    ),
+                  ]),
+                ),
+              ],
+              if (busy) ...[
+                const SizedBox(height: 16),
+                Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                  const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+                  const SizedBox(width: 10),
+                  Flexible(child: Text('$step…', style: t.bodyMedium)),
+                ]),
+                if (transfer.exporting) ...[
+                  const SizedBox(height: 8),
+                  Text('照片多的時候會花比較久。可以先切到別的 App，會繼續匯出，但不要從最近使用的清單把這個 App 滑掉。網路中斷時會等恢復後自動接著傳。',
+                      textAlign: TextAlign.center, style: t.bodySmall!.copyWith(color: c.warn)),
+                ],
+              ],
+              const DisclaimerText(Disclaimers.general),
             ]),
           ),
-          if (!widget.exportOnly) ...[
-            const SizedBox(height: 12),
-            AppCard(
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text('匯入', style: t.titleSmall),
-                const SizedBox(height: 6),
-                Text('選一個本 App 的匯出檔（.mff）。要用匯出時的 Google 帳號登入。同名的寶寶如果資料不一樣，'
-                    '可以選保留手機上的資料或用匯入檔取代；不同名的寶寶會新增。', style: t.bodyMedium),
-                const SizedBox(height: 6),
-                Text('匯入前會先關閉「紀錄與雲端同步」與「照片存到雲端」。匯入完成後請自行重新開啟，App 會再處理與雲端資料的差異。',
-                    style: t.bodySmall!.copyWith(color: c.warn)),
-                const SizedBox(height: 12),
-                OutlinedButton.icon(onPressed: busy ? null : _import, icon: const Icon(Icons.download_rounded), label: const Text('匯入')),
-              ]),
+          // 卡片下方剩下的空白:不透明的點擊區,沒有任何回饋,也不給無障礙服務。
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: GestureDetector(
+              key: ImportExportPage.blankKey,
+              behavior: HitTestBehavior.opaque,
+              excludeFromSemantics: true,
+              onTap: _tapBlank,
+              child: const SizedBox(width: double.infinity, height: _tapAreaMin),
             ),
-          ],
-          if (busy) ...[
-            const SizedBox(height: 16),
-            Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-              const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
-              const SizedBox(width: 10),
-              Flexible(child: Text('$step…', style: t.bodyMedium)),
-            ]),
-            if (transfer.exporting) ...[
-              const SizedBox(height: 8),
-              Text('照片多的時候會花比較久。可以先切到別的 App，會繼續匯出，但不要從最近使用的清單把這個 App 滑掉。網路中斷時會等恢復後自動接著傳。',
-                  textAlign: TextAlign.center, style: t.bodySmall!.copyWith(color: c.warn)),
-            ],
-          ],
-          const DisclaimerText(Disclaimers.general),
+          ),
         ]);
       },
     );
@@ -128,6 +199,88 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
       transfer.end();
     }
   }
+
+  static const _plainWarning = '這個檔案不會加密，也不綁任何 Google 帳號：檔案一旦外流，任何人都能打開、拿去用。要用這種方式匯出，請三思。';
+
+  /// 不加密匯出:不需要登入,存到使用者選的位置(檔案很大也不整個放進記憶體:從暫存的 zip 一段一段寫出)。
+  Future<void> _exportPlain() async {
+    final services = ref.read(servicesProvider);
+    final transfer = services.transfer;
+    if (!FilePicker.supportsSaveFileFromStream) {
+      _problem('匯出沒有完成', '這支手機不能用這種方式存檔。');
+      return;
+    }
+    if (!_begin(context, services, '準備', export: true)) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    void say(String text) => messenger
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 8)));
+    try {
+      final room = await services.exporter.roomNeededPlain();
+      if (!mounted) return;
+      final go = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('不加密匯出'),
+          content: SingleChildScrollView(
+            child: Text('要把這支手機上全部寶寶的紀錄與照片匯出成一個不加密的檔案嗎？\n\n$_plainWarning\n\n'
+                '製作時手機上大約需要 ${megabytesText(room)} 的空間，完成後會清掉。'),
+          ),
+          actions: [
+            TextButton(autofocus: true, onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: _wine, foregroundColor: Colors.white),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('我了解，仍要匯出'),
+            ),
+          ],
+        ),
+      );
+      if (go != true) return;
+      final result = await LongWork.during(
+          '匯出',
+          (tell) => services.exporter.runPlain(
+              save: _saveZip,
+              progress: (s) {
+                tell('匯出：$s');
+                transfer.update(s);
+              }));
+      transfer.end();
+      if (result == null) {
+        mounted ? _problem('沒有存檔', '沒有選擇存放的位置，這次沒有存檔。') : say('沒有存檔。');
+        return;
+      }
+      final lacks = result.missing == 0 ? '' : '\n\n有 ${result.missing} 張照片拿不到，沒有放進這個檔案。';
+      final text = '已存成不加密的檔案：\n${result.fileName}\n\n'
+          '寶寶 ${result.babies} 個、紀錄 ${result.records} 筆、照片 ${result.photos} 張。\n\n'
+          '請妥善保管，這個檔案任何人都能打開。$lacks';
+      if (!mounted) {
+        say('匯出完成，$text');
+        return;
+      }
+      await showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('匯出完成'),
+          content: Text(text),
+          actions: [FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('好'))],
+        ),
+      );
+    } on ExportProblem catch (e) {
+      mounted ? _problem('匯出沒有完成', e.message) : say('匯出沒有完成：${e.message}');
+    } catch (e, st) {
+      AppLog.error('export.plain_failed', e, st);
+      mounted ? _problem('匯出沒有完成', '匯出沒有成功，請再試一次。') : say('匯出沒有完成，請再試一次。');
+    } finally {
+      transfer.end();
+    }
+  }
+
+  static Future<Uri?> _saveZip(File zip, String name) => FilePicker.saveFileFromStream(
+        fileName: name,
+        data: zip.openRead().map((chunk) => chunk is Uint8List ? chunk : Uint8List.fromList(chunk)),
+        mimeType: 'application/zip',
+      );
 
   void _problem(String title, String message) => _problemDialog(context, title, message);
 
@@ -183,12 +336,22 @@ Future<void> importFlow(BuildContext context, WidgetRef ref, void Function(Strin
     if (picked.length > 1) throw const ImportProblem('一次只能匯入一個檔案，請只選一個匯出檔。');
     final file = File(paths.single);
     setStep('檢查檔案');
-    await services.importer.checkFile(file);
-    if (!context.mounted) return;
-    if (!await ensureDrive(context, services, '匯入')) return;
+    // 不加密的匯出檔:不用登入,但要先看過警告、輸入「匯入」;加密的(和認不出來的)照原本的流程。
+    final plain = await services.importer.kindOf(file) == ImportKind.plain;
+    if (plain) {
+      if (!context.mounted) return;
+      transfer.update('等待確認');
+      if (!await _approvePlain(context, picked.single.name)) throw const ImportProblem('沒有確認，沒有匯入。');
+    } else {
+      await services.importer.checkFile(file);
+      if (!context.mounted) return;
+      if (!await ensureDrive(context, services, '匯入')) {
+        throw ImportProblem(services.auth.signedIn ? '沒有取得雲端硬碟的權限，沒有匯入。' : '需要先登入，沒有匯入。');
+      }
+    }
     final ready = await LongWork.during(
         '匯入',
-        (tell) => services.importer.prepare(file, services.interactiveCloud(), progress: (s) {
+        (tell) => services.importer.prepare(file, plain ? null : services.interactiveCloud(), plainApproved: plain, progress: (s) {
               tell('匯入：$s');
               setStep(s);
             }));
@@ -238,7 +401,7 @@ Future<void> importFlow(BuildContext context, WidgetRef ref, void Function(Strin
   } on ImportProblem catch (e) {
     context.mounted ? _problemDialog(context, '沒有匯入', e.message) : say('沒有匯入：${e.message}');
   } catch (e, st) {
-    AppLog.error('import.error', e, st);
+    AppLog.error('import.error', _WithoutNames(e, [...paths, for (final f in picked) f.name]), st);
     if (!context.mounted) {
       // 紀錄的寫入在同一個交易裡,失敗時手機上的紀錄不變。
       say('匯入沒有成功，手機上的紀錄沒有改變，請再試一次。');
@@ -259,6 +422,58 @@ Future<void> importFlow(BuildContext context, WidgetRef ref, void Function(Strin
     setStep(null);
     transfer.end();
   }
+}
+
+/// 記錄用:例外的說明裡拿掉選到的檔案的路徑與檔名(檔名可能是任何東西,記錄的遮蔽只認得常見的副檔名)。
+class _WithoutNames {
+  _WithoutNames(this.error, this.names);
+
+  final Object error;
+  final List<String> names;
+
+  @override
+  String toString() {
+    var text = error.toString();
+    for (final name in [...names]..sort((a, b) => b.length - a.length)) {
+      if (name.isNotEmpty) text = text.replaceAll(name, '[檔名]');
+    }
+    // 記錄的 type 欄位會是這個類別:原本的類型放在說明前面。
+    return '${error.runtimeType}: $text';
+  }
+}
+
+/// 選到不加密的匯出檔:說明風險,輸入「匯入」才能按確定。
+Future<bool> _approvePlain(BuildContext context, String name) async {
+  final controller = TextEditingController();
+  final ok = await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setState) => AlertDialog(
+        scrollable: true,
+        title: const Text('不加密的匯出檔'),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('這是一個不加密的匯出檔，內容可能不是由你本人撰寫，會不會有危害手機的內容，我們並不知道，是否確定要匯入'),
+          const SizedBox(height: 8),
+          Text('檔案：$name', style: Theme.of(ctx).textTheme.bodySmall),
+          const SizedBox(height: 8),
+          TextField(
+            controller: controller,
+            decoration: const InputDecoration(hintText: '請輸入「匯入」'),
+            onChanged: (_) => setState(() {}),
+          ),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(
+            onPressed: controller.text.trim() == '匯入' ? () => Navigator.pop(ctx, true) : null,
+            child: const Text('匯入'),
+          ),
+        ],
+      ),
+    ),
+  );
+  return ok == true;
 }
 
 Future<bool> _askReplace(BuildContext context, String name) async {

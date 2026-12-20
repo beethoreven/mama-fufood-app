@@ -10,6 +10,8 @@ import '../core/log.dart';
 /// Android 的選擇器不會給 App 使用者的原檔,而是先複製一份到暫存資料夾,用完也不會刪:
 /// - 選照片(image_picker):`<cache>/<uuid>/<檔名>`,原始大小、含所有附帶資訊。
 /// - 選匯入檔(file_picker):`<cache>/file_picker/<uuid>/<檔名>`。
+/// - 存檔時覆蓋既有的檔案(file_picker 的 saveFileFromStream):先把整份寫到 `<cache>/file_picker_save/save*.tmp`,
+///   最後才寫進使用者選的檔案;存到一半被關掉就留下一份完整、可讀的資料(例如不加密的匯出檔)。
 ///
 /// 所以讀完就刪([removePicked]);中途被關掉留下的,開 App 時清掉([sweep])。
 /// 只刪暫存資料夾裡的東西,不會動到使用者自己的檔案。
@@ -22,6 +24,7 @@ class CacheLeftovers {
   static const exportPrefix = 'export_';
   static const importPrefix = 'import_';
   static const _filePickerFolder = 'file_picker';
+  static const _filePickerSaveFolder = 'file_picker_save';
   static final _uuid = RegExp(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', caseSensitive: false);
 
   /// 刪掉選擇器複製的那一份,連同外掛為它建的資料夾。不在暫存資料夾裡的不動。不會丟出例外。
@@ -56,7 +59,7 @@ class CacheLeftovers {
       for (final entry in await root.list(followLinks: false).toList()) {
         if (entry is! Directory) continue;
         final name = p.basename(entry.path);
-        if (name == draftFolder || name == _filePickerFolder) {
+        if (name == draftFolder || name == _filePickerFolder || name == _filePickerSaveFolder) {
           found.addAll(await entry.list(followLinks: false).toList());
         } else if (name.startsWith(exportPrefix) || name.startsWith(importPrefix) || _uuid.hasMatch(name)) {
           found.add(entry);

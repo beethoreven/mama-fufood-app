@@ -916,21 +916,59 @@ class PhotoService {
     }
     final c = _gatedCloud();
     if (c == null) return null;
-    Future<List<int>?> fetch() async {
-      final part = await _download(c, id, patience: patience, tellWaiting: waiting);
-      if (part == null) return null;
-      try {
-        return await part.readAsBytes();
-      } finally {
-        await deleteIfThere(part);
-      }
-    }
+    Future<List<int>?> fetch() => _fetchBytes(c, id, patience: patience, waiting: waiting);
 
     try {
       return await (patience == null ? fetch().timeout(loadTimeout) : patience.tryAgain(fetch, waiting: waiting));
     } catch (e) {
       AppLog.warn('photo.bytes_failed', {'type': e.runtimeType.toString()});
       return null;
+    }
+  }
+
+  /// 手機上那一份(正本或暫存)的大小;手機上沒有回 null。
+  Future<int?> phoneBytes(String id) async {
+    try {
+      return await (await _onPhone(id))?.length();
+    } on FileSystemException {
+      return null;
+    }
+  }
+
+  /// 不加密匯出用:和 [bytesOf] 一樣先找手機上的,再從雲端下載(斷線時照 [patience] 等)。
+  ///
+  /// 回 null 只代表「這支手機拿不到」:沒有登入、沒有雲端硬碟權限、雲端找不到。
+  /// 其他的照樣丟出去,由匯出中止:斷線等到放棄、手機寫不進去(空間不足)、正在登出。
+  Future<List<int>?> bytesIfReachable(String id, {required Patience patience, void Function()? waiting}) async {
+    for (var i = 0; i < 2; i++) {
+      try {
+        final here = await _onPhone(id);
+        if (here != null) return await here.readAsBytes();
+      } on FileSystemException {
+        continue;
+      }
+    }
+    try {
+      final c = _gatedCloud();
+      if (c == null) return null;
+      return await patience.tryAgain(() => _fetchBytes(c, id, patience: patience, waiting: waiting), waiting: waiting);
+    } on NotSignedIn {
+      return null;
+    } on DriveNotAuthorized {
+      return null;
+    } on CloudError catch (e) {
+      if (e.kind == 'unauthorized' || e.kind == 'not_found') return null;
+      rethrow;
+    }
+  }
+
+  Future<List<int>?> _fetchBytes(CloudStore c, String id, {Patience? patience, void Function()? waiting}) async {
+    final part = await _download(c, id, patience: patience, tellWaiting: waiting);
+    if (part == null) return null;
+    try {
+      return await part.readAsBytes();
+    } finally {
+      await deleteIfThere(part);
     }
   }
 
