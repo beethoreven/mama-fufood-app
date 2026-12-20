@@ -141,18 +141,30 @@ class _TabItem extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.colors;
     final color = selected ? c.accent : c.text2;
-    final content = Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Icon(icon, size: selected ? 28 : 22, color: color, fill: selected ? 1 : 0),
-        const SizedBox(height: 2),
-        Text(label,
-            style: weight(Theme.of(context).textTheme.labelSmall!.copyWith(color: color, fontSize: 11), selected ? 500 : 400)),
-      ],
+    // 頁籤列固定 64 dp:標籤跟著手機字級放大最多 1.3 倍(跟 Material 的 NavigationBar 一樣)、只排一行;
+    // 還是放不下(很窄的手機)就整塊縮小,不溢出。
+    final content = Center(
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: selected ? 28 : 22, color: color, fill: selected ? 1 : 0),
+            const SizedBox(height: 2),
+            Text(label,
+                maxLines: 1,
+                textScaler: MediaQuery.textScalerOf(context).clamp(maxScaleFactor: _maxLabelScale),
+                style:
+                    weight(Theme.of(context).textTheme.labelSmall!.copyWith(color: color, fontSize: 11), selected ? 500 : 400)),
+          ],
+        ),
+      ),
     );
     return InkWell(onTap: onTap, child: Semantics(selected: selected, button: true, child: content));
   }
 }
+
+const _maxLabelScale = 1.3;
 
 class _TopBar extends ConsumerWidget implements PreferredSizeWidget {
   const _TopBar({required this.sub});
