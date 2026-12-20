@@ -237,9 +237,19 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
         ),
       );
       if (go != true) return;
+      // 只在雲端的照片由使用者選:下載要連得上雲端硬碟(原本的帳號拿不到權杖時會失敗),只匯出手機上有的完全不碰雲端。
+      final cloudOnly = await services.exporter.cloudOnlyPhotos();
+      var download = false;
+      if (cloudOnly > 0) {
+        if (!mounted) return;
+        final choice = await _askCloudOnly(context, cloudOnly);
+        if (choice == null) return;
+        download = choice;
+      }
       final result = await LongWork.during(
           '匯出',
           (tell) => services.exporter.runPlain(
+              download: download,
               save: _saveZip,
               progress: (s) {
                 tell('匯出：$s');
@@ -247,7 +257,7 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
               }));
       transfer.end();
       if (result == null) {
-        mounted ? _problem('沒有存檔', '沒有選擇存放的位置，這次沒有存檔。') : say('沒有存檔。');
+        say('沒有存檔');
         return;
       }
       final lacks = result.missing == 0 ? '' : '\n\n有 ${result.missing} 張照片拿不到，沒有放進這個檔案。';
@@ -275,6 +285,21 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
       transfer.end();
     }
   }
+
+  /// 有照片只在雲端:true 是下載後放進來,false 是只匯出手機上有的,null 是取消。
+  static Future<bool?> _askCloudOnly(BuildContext context, int n) => showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          content: SingleChildScrollView(
+            child: Text('有 $n 張照片只在雲端。要先下載放進來（需要能連上雲端硬碟），還是只匯出手機上有的？'),
+          ),
+          actions: [
+            TextButton(autofocus: true, onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('只匯出手機上有的')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('下載後放進來')),
+          ],
+        ),
+      );
 
   static Future<Uri?> _saveZip(File zip, String name) => FilePicker.saveFileFromStream(
         fileName: name,

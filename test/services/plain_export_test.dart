@@ -1,10 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
 import 'package:mama_fufood/data/database.dart';
 import 'package:mama_fufood/data/store.dart';
 import 'package:mama_fufood/services/api_client.dart';
@@ -35,6 +38,31 @@ class _SignedOutCloud implements CloudStore {
     calls++;
     throw const NotSignedIn();
   }
+}
+
+/// 系統給不出權杖(原本的帳號被停用或從手機移除時可能這樣):每個操作都丟 GoogleSignInException。
+class _NoTokenCloud implements CloudStore {
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw const GoogleSignInException(code: GoogleSignInExceptionCode.unknownError, description: 'Authorization failed');
+}
+
+/// 已知的雲端編號下載時找不到,用檔名找時給不出權杖。
+class _ByNameFails implements CloudStore {
+  _ByNameFails(this.inner);
+
+  final FakeCloud inner;
+
+  @override
+  Future<void> downloadLarge(String fileId, File target, {TransferProgress? progress, Patience? patience}) =>
+      throw const CloudError('not_found', '雲端硬碟上找不到這個檔案');
+
+  @override
+  Future<CloudFile?> findByName(String name) =>
+      throw const GoogleSignInException(code: GoogleSignInExceptionCode.unknownError, description: 'Authorization failed');
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => throw UnimplementedError('${invocation.memberName}');
 }
 
 /// 雲端硬碟拒絕(沒有權限)。
@@ -120,7 +148,7 @@ void main() {
       test(label, () async {
         current = signedOut;
         final out = File('${root.path}/out.zip');
-        final done = (await exporter().runPlain(save: saveTo(out)))!;
+        final done = (await exporter().runPlain(download: true, save: saveTo(out)))!;
         expect(done.babies, 2);
         expect(done.records, 3);
         expect(done.photos, 1, reason: '手機上的那張');
@@ -152,7 +180,7 @@ void main() {
   group('只在雲端的照片', () {
     test('登入著、拿得到：下載放進去', () async {
       final out = File('${root.path}/out.zip');
-      final done = (await exporter().runPlain(save: saveTo(out)))!;
+      final done = (await exporter().runPlain(download: true, save: saveTo(out)))!;
       expect(done.photos, 2);
       expect(done.missing, 0);
       final (other, otherPhotos) = await importFresh(out);
@@ -162,10 +190,10 @@ void main() {
 
     test('沒有權限、雲端找不到：算沒放進來，繼續做', () async {
       current = () => _RefusingCloud();
-      expect((await exporter().runPlain(save: saveTo(File('${root.path}/a.zip'))))!.missing, 1);
+      expect((await exporter().runPlain(download: true, save: saveTo(File('${root.path}/a.zip'))))!.missing, 1);
       current = () => cloud;
       cloud.files.removeWhere((_, e) => e.name == '$cloudOnly.jpg');
-      final done = (await exporter().runPlain(save: saveTo(File('${root.path}/b.zip'))))!;
+      final done = (await exporter().runPlain(download: true, save: saveTo(File('${root.path}/b.zip'))))!;
       expect(done.missing, 1);
       expect(done.photos, 1);
     });
@@ -174,7 +202,7 @@ void main() {
       cloud.phoneFullAfter = 0;
       var asked = false;
       await expectLater(
-          exporter().runPlain(save: (zip, name) async {
+          exporter().runPlain(download: true, save: (zip, name) async {
             asked = true;
             return null;
           }),
@@ -185,7 +213,7 @@ void main() {
 
     test('一直連不上：跟一般匯出一樣試完才放棄，整份中止', () async {
       cloud.brokenDownloads = 99;
-      await expectLater(exporter().runPlain(save: (zip, name) async => Uri.file(zip.path)), throwsA(isA<ExportProblem>()));
+      await expectLater(exporter().runPlain(download: true, save: (zip, name) async => Uri.file(zip.path)), throwsA(isA<ExportProblem>()));
       expect(cloud.brokenDownloads, 95);
       expect(left(), isEmpty);
     });
@@ -193,7 +221,7 @@ void main() {
     test('斷線一下：等恢復後接著做', () async {
       cloud.brokenDownloads = 2;
       final steps = <String>[];
-      final done = (await exporter().runPlain(save: saveTo(File('${root.path}/out.zip')), progress: steps.add))!;
+      final done = (await exporter().runPlain(download: true, save: saveTo(File('${root.path}/out.zip')), progress: steps.add))!;
       expect(done.missing, 0);
       expect(steps, contains(contains('網路中斷')));
     });
@@ -205,10 +233,78 @@ void main() {
     expect(room, lessThan(2 * (1024 * 1024 + 3 + 600 * 1024) + 64 * 1024));
   });
 
+  group('只在雲端的照片由使用者選', () {
+    test('數只在雲端的照片：只看手機，不碰雲端', () async {
+      var asked = 0;
+      current = () {
+        asked++;
+        return cloud;
+      };
+      final ops = cloud.ops;
+      expect(await exporter().cloudOnlyPhotos(), 1);
+      expect(asked, 0);
+      expect(cloud.ops, ops);
+      // 只在雲端的那筆刪掉之後就沒有了(不用問使用者)。
+      final up = (await store.watchAll(1).first).singleWhere((r) => r.note == '雲端的照片');
+      await store.deleteRecord(up.id);
+      expect(await exporter().cloudOnlyPhotos(), 0);
+    });
+
+    test('只匯出手機上有的：雲端一次都沒碰，數量正確，換一支手機匯入得了', () async {
+      var asked = 0;
+      final signedOut = _SignedOutCloud();
+      current = () {
+        asked++;
+        return signedOut;
+      };
+      final ops = cloud.ops;
+      final out = File('${root.path}/out.zip');
+      final done = (await exporter().runPlain(download: false, save: saveTo(out)))!;
+      expect(asked, 0, reason: '連取雲端都沒有');
+      expect(signedOut.calls, 0);
+      expect(cloud.ops, ops);
+      expect(done.photos, 1);
+      expect(done.missing, 1);
+      final (other, otherPhotos) = await importFresh(out);
+      final all = [for (final b in await other.babies()) ...await other.watchAll(b.seq).first];
+      expect(all, hasLength(3));
+      expect(all.singleWhere((r) => r.note == '雲端的照片').photoIds, isEmpty);
+      expect(await otherPhotos.bytesOf(local), [1, 2, 3]);
+      await other.db.close();
+    });
+
+    for (final (label, broken) in <(String, CloudStore Function())>[
+      ('每個操作都給不出權杖', () => _NoTokenCloud()),
+      // 已知的雲端編號找不到,改用檔名找時才給不出權杖(對應 GoogleDriveStore 在 try 外面拿權杖的那條路)。
+      ('用檔名找照片時給不出權杖', () => _ByNameFails(cloud)),
+    ]) {
+      test('下載後放進來：$label → 中止，提醒可以改選只匯出手機上有的；暫存清掉', () async {
+        current = broken;
+        var asked = false;
+        await expectLater(
+            exporter().runPlain(
+                download: true,
+                save: (zip, name) async {
+                  asked = true;
+                  return null;
+                }),
+            throwsA(isA<ExportProblem>().having((e) => e.message, 'message', endsWith(phoneOnlyHint))));
+        expect(asked, isFalse);
+        expect(left(), isEmpty);
+      });
+    }
+
+    test('下載後放進來：一直連不上也提醒可以改選', () async {
+      cloud.brokenDownloads = 99;
+      await expectLater(exporter().runPlain(download: true, save: (zip, name) async => Uri.file(zip.path)),
+          throwsA(isA<ExportProblem>().having((e) => e.message, 'message', allOf(contains('網路'), endsWith(phoneOnlyHint)))));
+    });
+  });
+
   group('暫存的 zip 一定刪掉', () {
     test('存檔畫面按取消：回傳 null（沒有存檔），暫存已刪', () async {
       var existed = false;
-      final done = await exporter().runPlain(save: (zip, name) async {
+      final done = await exporter().runPlain(download: true, save: (zip, name) async {
         existed = zip.existsSync() && left().isNotEmpty;
         return null;
       });
@@ -218,7 +314,7 @@ void main() {
     });
 
     test('寫出失敗：例外照樣丟出，暫存已刪', () async {
-      await expectLater(exporter().runPlain(save: (zip, name) async => throw StateError('寫不進去')), throwsStateError);
+      await expectLater(exporter().runPlain(download: true, save: (zip, name) async => throw StateError('寫不進去')), throwsStateError);
       expect(left(), isEmpty);
     });
   });
@@ -230,7 +326,7 @@ void main() {
     setUp(() async {
       importer = ImportService(store: store, photos: photos, api: _NoApi(), appVersion: () => '3.8.0');
       plain = File('${root.path}/plain.zip');
-      await exporter().runPlain(save: saveTo(plain));
+      await exporter().runPlain(download: true, save: saveTo(plain));
     });
 
     test('沒有確認過的不加密檔：拒絕，不用給雲端也不會去讀', () async {
@@ -290,5 +386,72 @@ void main() {
       final plan = await importer.prepare(ok, null, plainApproved: true);
       await importer.cleanup(plan);
     });
+
+    group('解開時數實際的位元組，不只信 zip 宣告的大小', () {
+      late Map<String, Object?> data;
+      setUp(() {
+        final archive = ZipDecoder().decodeBytes(plain.readAsBytesSync());
+        data = jsonDecode(utf8.decode(archive.findFile('data.json')!.readBytes()!)) as Map<String, Object?>;
+      });
+      tearDown(() => ImportService.dataJsonMax = 64 * 1024 * 1024);
+
+      /// data.json 後面加很多空白(還是合法的 JSON,壓縮後很小),照片照樣放進去。
+      Uint8List zipWith({int padding = 0, int photoBytes = 3}) => ZipEncoder().encodeBytes(Archive()
+        ..addFile(ArchiveFile.string('data.json', jsonEncode(data) + ' ' * padding))
+        ..addFile(ArchiveFile.bytes('photos/$local.jpg', List.filled(photoBytes, 1)))
+        ..addFile(ArchiveFile.bytes('photos/$cloudOnly.jpg', [7, 7, 7])));
+
+      Future<void> expectRefused(List<int> bytes, String message) async {
+        final f = File('${root.path}/z${bytes.length}_${message.length}.zip')..writeAsBytesSync(bytes);
+        await expectLater(importer.prepare(f, null, plainApproved: true),
+            throwsA(isA<ImportProblem>().having((e) => e.message, 'message', message)));
+        expect(f.existsSync(), isTrue);
+      }
+
+      test('對照：沒改過的可以匯入', () async {
+        final f = File('${root.path}/fine.zip')..writeAsBytesSync(zipWith(padding: 2 * 1024 * 1024, photoBytes: 100 * 1024));
+        await importer.cleanup(await importer.prepare(f, null, plainApproved: true));
+      });
+
+      test('data.json 宣告 100 位元組、實際 2 MB：拒絕', () async {
+        await expectRefused(_declare(zipWith(padding: 2 * 1024 * 1024), 'data.json', 100), ImportService.incomplete);
+      });
+
+      test('照片宣告 10 位元組、實際 100 KB：拒絕', () async {
+        await expectRefused(_declare(zipWith(photoBytes: 100 * 1024), 'photos/$local.jpg', 10), ImportService.incomplete);
+      });
+
+      test('data.json 超過上限：拒絕', () async {
+        ImportService.dataJsonMax = 1000;
+        await expectRefused(zipWith(padding: 2000), '檔案太大，無法匯入。');
+      });
+
+      test('結構不對的 zip、被截斷的 zip：說檔案損壞或內容不完整，不是一般錯誤', () async {
+        await expectRefused([0x50, 0x4b, 0x03, 0x04, for (var i = 0; i < 500; i++) (i * 37) % 251], ImportService.broken);
+        final whole = zipWith(padding: 4096);
+        await expectRefused(whole.sublist(0, whole.length - 30), ImportService.broken);
+      });
+    });
   });
+}
+
+/// 把 zip 裡 [name] 這一項宣告的解開後大小(本地檔頭與中央目錄兩處)改成 [size]。
+Uint8List _declare(Uint8List zip, String name, int size) {
+  final out = Uint8List.fromList(zip);
+  final view = ByteData.sublistView(out);
+  final wanted = utf8.encode(name);
+  bool named(int at, int length) => length == wanted.length && listEquals(out.sublist(at, at + length), wanted);
+  var patched = 0;
+  for (var i = 0; i + 46 <= out.length; i++) {
+    final sig = view.getUint32(i, Endian.little);
+    if (sig == 0x04034b50 && named(i + 30, view.getUint16(i + 26, Endian.little))) {
+      view.setUint32(i + 22, size, Endian.little);
+      patched++;
+    } else if (sig == 0x02014b50 && named(i + 46, view.getUint16(i + 28, Endian.little))) {
+      view.setUint32(i + 24, size, Endian.little);
+      patched++;
+    }
+  }
+  expect(patched, 2, reason: '本地檔頭與中央目錄各一處');
+  return out;
 }

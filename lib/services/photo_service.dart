@@ -926,6 +926,21 @@ class PhotoService {
     }
   }
 
+  /// 只讀手機上那一份(正本或暫存),完全不碰雲端;手機上沒有回 null。
+  Future<List<int>?> bytesOnPhone(String id) async {
+    // 兩次:剛要讀的時候,正本可能剛好被搬到暫存。
+    for (var i = 0; i < 2; i++) {
+      try {
+        final here = await _onPhone(id);
+        if (here == null) return null;
+        return await here.readAsBytes();
+      } on FileSystemException {
+        continue;
+      }
+    }
+    return null;
+  }
+
   /// 手機上那一份(正本或暫存)的大小;手機上沒有回 null。
   Future<int?> phoneBytes(String id) async {
     try {
@@ -940,14 +955,8 @@ class PhotoService {
   /// 回 null 只代表「這支手機拿不到」:沒有登入、沒有雲端硬碟權限、雲端找不到。
   /// 其他的照樣丟出去,由匯出中止:斷線等到放棄、手機寫不進去(空間不足)、正在登出。
   Future<List<int>?> bytesIfReachable(String id, {required Patience patience, void Function()? waiting}) async {
-    for (var i = 0; i < 2; i++) {
-      try {
-        final here = await _onPhone(id);
-        if (here != null) return await here.readAsBytes();
-      } on FileSystemException {
-        continue;
-      }
-    }
+    final here = await bytesOnPhone(id);
+    if (here != null) return here;
     try {
       final c = _gatedCloud();
       if (c == null) return null;

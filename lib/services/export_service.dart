@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -124,33 +123,42 @@ class ExportService {
   Future<int> roomNeededPlain() async {
     final data = await buildData();
     var bytes = 1024 * 1024 + utf8.encode(jsonEncode(data)).length;
-    for (final b in data['babies'] as List) {
-      for (final r in (b as Map)['records'] as List) {
-        for (final path in (r as Map)['photos'] as List) {
-          bytes += await photos.phoneBytes(_photoId(path as String)) ?? _roughPhotoBytes;
-        }
-      }
+    for (final id in _photoIdsOf(data)) {
+      bytes += await photos.phoneBytes(id) ?? _roughPhotoBytes;
     }
     return 2 * bytes;
   }
 
+  /// 要匯出的照片裡,手機上沒有(只在雲端)的張數。只看手機,不碰雲端。
+  Future<int> cloudOnlyPhotos() async {
+    var n = 0;
+    for (final id in _photoIdsOf(await buildData())) {
+      if (await photos.phoneBytes(id) == null) n++;
+    }
+    return n;
+  }
+
+  /// data.json 裡紀錄提到的照片(不重複)。
+  static List<String> _photoIdsOf(Map<String, Object?> data) => {
+        for (final b in data['babies'] as List)
+          for (final r in (b as Map)['records'] as List)
+            for (final path in (r as Map)['photos'] as List) _photoId(path as String),
+      }.toList();
+
   /// 整理資料、收齊照片,做成匯出檔裡面的那個 zip(data.json 與 photos/{UUID}.jpg)。
   ///
-  /// - [skipUnreachable] = false(一般匯出):任何一張照片拿不到,整份匯出失敗(備份要嘛完整、要嘛不做)。
-  /// - [skipUnreachable] = true(不加密匯出):這支手機拿不到的照片(沒登入、沒有權限、雲端找不到)不放進去,
-  ///   也從 data.json 的紀錄裡拿掉:匯入時 data.json 提到的照片一定要在 zip 裡,不然整份不收。
-  ///   斷線等到放棄、手機寫不進去,一樣整份失敗。
+  /// - [_Photos.all](一般匯出):任何一張照片拿不到,整份匯出失敗(備份要嘛完整、要嘛不做)。
+  /// - [_Photos.reachable](不加密匯出,下載只在雲端的):這支手機拿不到的照片(沒登入、沒有權限、雲端找不到)
+  ///   不放進去;斷線等到放棄、手機寫不進去等其他錯誤,一樣整份失敗。
+  /// - [_Photos.phoneOnly](不加密匯出,只放手機上有的):完全不碰雲端,手機上沒有的不放進去。
   ///
+  /// 沒放進去的照片也從 data.json 的紀錄裡拿掉:匯入時 data.json 提到的照片一定要在 zip 裡,不然整份不收。
   /// data.json 在照片之後才寫:要先知道哪些照片沒放進來。
-  Future<_Packed> _pack(Directory tmp, {required bool skipUnreachable, void Function(String step)? progress}) async {
+  Future<_Packed> _pack(Directory tmp, {required _Photos mode, void Function(String step)? progress}) async {
     progress?.call('整理資料');
     final data = await buildData();
     // 不重複(格式上一張照片只屬於一筆紀錄,這裡再保險一次):同時下載同一張會寫同一個檔案。
-    final photoIds = {
-      for (final b in data['babies'] as List)
-        for (final r in (b as Map)['records'] as List)
-          for (final path in (r as Map)['photos'] as List) _photoId(path as String),
-    }.toList();
+    final photoIds = _photoIdsOf(data);
     final zipFile = File(p.join(tmp.path, 'data.zip'));
     final encoder = ZipFileEncoder()..create(zipFile.path);
     final missing = <String>{};
@@ -163,18 +171,17 @@ class ExportService {
       // 同時下載好幾張:一張才幾百 KB,一張接一張的話,時間大多花在等雲端回覆。
       await together(photoIds, TransferSpec.photosAtOnce, (id) async {
         void waiting() => progress?.call('網路中斷，等恢復後接著下載照片（已完成 $done／${photoIds.length}）');
-        final List<int>? bytes;
-        if (skipUnreachable) {
-          bytes = await photos.bytesIfReachable(id, patience: patience(), waiting: waiting);
-          if (bytes == null) {
-            missing.add(id);
-            done++;
-            tell();
-            return;
-          }
-        } else {
-          bytes = await photos.bytesOf(id, patience: patience(), waiting: waiting);
-          if (bytes == null) throw const ExportProblem('有照片無法從雲端下載，這次沒有匯出。請確認網路後再試。');
+        final bytes = switch (mode) {
+          _Photos.all => await photos.bytesOf(id, patience: patience(), waiting: waiting),
+          _Photos.reachable => await photos.bytesIfReachable(id, patience: patience(), waiting: waiting),
+          _Photos.phoneOnly => await photos.bytesOnPhone(id),
+        };
+        if (bytes == null) {
+          if (mode == _Photos.all) throw const ExportProblem('有照片無法從雲端下載，這次沒有匯出。請確認網路後再試。');
+          missing.add(id);
+          done++;
+          tell();
+          return;
         }
         final f = File(p.join(tmp.path, '$id.jpg'));
         await f.writeAsBytes(bytes);
@@ -232,7 +239,7 @@ class ExportService {
     final tmp = await _workDir();
     String? uploadedId;
     try {
-      final packed = await _pack(tmp, skipUnreachable: false, progress: progress);
+      final packed = await _pack(tmp, mode: _Photos.all, progress: progress);
 
       progress?.call('加密');
       void waiting() => progress?.call('網路中斷，等恢復後接著做');
@@ -286,16 +293,23 @@ class ExportService {
   /// 不加密匯出:做出跟一般匯出檔裡面一樣的 zip(同樣的 data.json、照片資料夾與格式版本),不加密、
   /// 不綁任何帳號,由 [save] 讓使用者選地方存([save] 回傳 null 是使用者取消:回傳 null,沒有存檔)。
   ///
-  /// 不需要登入:不讀金鑰、不碰雲端硬碟的資料夾、不上傳。只在雲端、這支手機拿不到的照片不放進去
-  /// ([PlainExportResult.missing]);拿得到的照一般匯出的耐心下載。
+  /// 不需要登入:不讀金鑰、不碰雲端硬碟的資料夾、不上傳。只在雲端的照片:
+  /// - [download] = false:完全不碰雲端(不要權杖、不連線),都不放進去。
+  /// - [download] = true:照一般匯出的耐心下載;這支手機拿不到的(沒登入、沒有權限、雲端找不到)不放進去,
+  ///   其他任何錯誤(斷線等到放棄、系統給不出權杖等)整份中止,訊息提醒可以改成只匯出手機上有的。
+  /// 沒放進去的張數是 [PlainExportResult.missing]。
   ///
   /// ★ 暫存的 zip 是任何人都讀得懂的完整資料:成功、失敗、取消都在這裡刪掉;中途被關掉留下的,
   ///   開 App 時由 [CacheLeftovers.sweep] 清掉(資料夾名稱以 [CacheLeftovers.exportPrefix] 開頭)。
   Future<PlainExportResult?> runPlain(
-      {required Future<Uri?> Function(File zip, String fileName) save, void Function(String step)? progress}) async {
+      {required bool download,
+      required Future<Uri?> Function(File zip, String fileName) save,
+      void Function(String step)? progress}) async {
     final tmp = await _workDir();
+    var packing = true;
     try {
-      final packed = await _pack(tmp, skipUnreachable: true, progress: progress);
+      final packed = await _pack(tmp, mode: download ? _Photos.reachable : _Photos.phoneOnly, progress: progress);
+      packing = false;
       progress?.call('檢查');
       final babies = await _verify(packed.zip, packed);
       progress?.call('選擇存放的位置');
@@ -308,19 +322,26 @@ class ExportService {
     } on _VerifyFailed {
       AppLog.warn('export.verify_failed');
       throw const ExportProblem('匯出沒有成功，請再試一次。');
-    } on CloudError catch (e) {
-      // 拿不到的照片已經略過了;到這裡的是斷線(或雲端一直忙)等到放棄,或正在登出。
-      if (e.mayRecover) throw const ExportProblem('有照片無法從雲端下載，這次沒有匯出。請確認網路後再試。');
-      throw ExportProblem(e.message);
-    } on TimeoutException {
-      throw const ExportProblem('有照片無法從雲端下載，這次沒有匯出。請確認網路後再試。');
     } on FileSystemException {
-      throw const ExportProblem('手機的空間不足或寫不進去，這次沒有匯出。請清出一些空間再試。');
+      throw ExportProblem('手機的空間不足或寫不進去，這次沒有匯出。請清出一些空間再試。${download && packing ? phoneOnlyHint : ''}');
+    } catch (e) {
+      if (!(download && packing)) rethrow;
+      // 下載只在雲端的照片時:拿不到的已經略過了,到這裡的是其他任何錯誤(斷線或雲端一直忙等到放棄、
+      // 系統給不出權杖、正在登出……),都中止,並提醒可以改成不碰雲端。
+      AppLog.warn('export.plain_download_failed', {'type': e.runtimeType.toString()});
+      final why = e is CloudError && !e.mayRecover ? '${e.message}，這次沒有匯出。' : '有照片無法從雲端下載，這次沒有匯出。請確認網路後再試。';
+      throw ExportProblem('$why$phoneOnlyHint');
     } finally {
       if (await tmp.exists()) await tmp.delete(recursive: true);
     }
   }
 }
+
+/// 下載只在雲端的照片失敗時,附在訊息後面的提示。
+const phoneOnlyHint = '也可以改選「只匯出手機上有的」。';
+
+/// 匯出時照片怎麼拿(見 [ExportService._pack])。
+enum _Photos { all, reachable, phoneOnly }
 
 class _Packed {
   const _Packed({required this.zip, required this.babies, required this.records, required this.photoIds, required this.missing});

@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -83,7 +84,7 @@ void main() {
         final baby = await other.addBaby('三寶');
         await addRecord(other, babySeq: baby.seq, note: '不加密的');
         final f = File('${root.path}/plain.zip');
-        await ExportService(store: other, photos: photos, appVersion: () => '1.0.0').runPlain(save: (zip, name) async {
+        await ExportService(store: other, photos: photos, appVersion: () => '1.0.0').runPlain(download: false, save: (zip, name) async {
           await zip.copy(f.path);
           return Uri.file(f.path);
         });
@@ -148,6 +149,7 @@ void main() {
             const Color(0xFF7B1E2B));
         await tap(tester, find.text('我了解，仍要匯出'));
         await waitFor(tester, find.text('匯出完成'));
+        expect(find.text('只匯出手機上有的'), findsNothing, reason: '沒有只在雲端的照片時不問');
         expect(find.text('需要登入'), findsNothing);
         expect(find.textContaining('已存成不加密的檔案：\n媽媽記副食品_不加密_'), findsOneWidget);
         expect(find.textContaining('請妥善保管，這個檔案任何人都能打開。'), findsOneWidget);
@@ -156,6 +158,33 @@ void main() {
         expect(picker.savedMime, 'application/zip');
         expect(picker.saved!.readAsBytesSync().sublist(0, 4), [0x50, 0x4b, 0x03, 0x04]);
         expect(_workFiles(root), isEmpty, reason: '暫存的 zip 已刪');
+      });
+    });
+
+    testWidgets('有照片只在雲端：先問；選只匯出手機上有的就不碰雲端，完成時說有幾張沒放進來', (tester) async {
+      const id = '1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d';
+      var asked = 0;
+      final s = Scenario('plain_export_cloud_only', go: (t) => openMenu(t, '匯入/匯出'), shows: () => find.text('匯出'));
+      await runScenario(tester, s, screens[2], 1.0, ignoreOverflow: true, seed: (sv) async {
+        sv.debugCloud = () {
+          asked++;
+          return FakeCloud();
+        };
+        final r = await addRecord(sv.store, note: '雲端的照片', photoIds: [id]);
+        await sv.store.db.into(sv.store.db.photos).insert(PhotosCompanion.insert(
+            id: id, recordId: r.id, createdAt: 0, hasLocal: const Value(false), cloudFileId: const Value('f1')));
+      }, check: () async {
+        await tapBlank(tester, 20, const Duration(milliseconds: 100));
+        await tap(tester, plainButton);
+        await waitFor(tester, find.text('我了解，仍要匯出'));
+        await tap(tester, find.text('我了解，仍要匯出'));
+        await waitFor(tester, find.text('有 1 張照片只在雲端。要先下載放進來（需要能連上雲端硬碟），還是只匯出手機上有的？'));
+        expect(find.text('取消'), findsOneWidget);
+        expect(find.text('下載後放進來'), findsOneWidget);
+        await tap(tester, find.text('只匯出手機上有的'));
+        await waitFor(tester, find.text('匯出完成'));
+        expect(find.textContaining('有 1 張照片拿不到，沒有放進這個檔案。'), findsOneWidget);
+        expect(asked, 0, reason: '不加密匯出不用按鈕操作的雲端');
       });
     });
 

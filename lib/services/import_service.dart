@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
@@ -91,6 +92,34 @@ class ImportService {
     return 0;
   }
 
+  /// zip 本身壞了、解不開或內容和宣告的不符。
+  static const broken = '檔案損壞或內容不完整，無法匯入。';
+
+  /// 解開的內容比 zip 宣告的多,或超過上限:停下來,不再寫。
+  static const incomplete = '檔案內容不完整，無法匯入。';
+
+  /// 解開後全部加起來的上限。
+  static const unpackedMax = 4 * 1024 * 1024 * 1024;
+
+  /// data.json 的上限(整份讀進記憶體)。
+  @visibleForTesting
+  static int dataJsonMax = 64 * 1024 * 1024;
+
+  /// 解開一項寫到 [out],邊寫邊數,超過 [max] 位元組就停。回傳寫了多少。
+  /// zip 函式庫本身也不讓一項解出比宣告的大小更多的內容(ArchiveLimitException)。
+  static int _unpack(ArchiveFile entry, OutputStream out, int max) {
+    final counted = _Counted(out, max);
+    try {
+      entry.writeContent(counted);
+    } on ArchiveLimitException {
+      throw const ImportProblem(incomplete);
+    } on FormatException {
+      throw ImportProblem(counted.exceeded ? incomplete : broken);
+    }
+    if (counted.exceeded) throw const ImportProblem(incomplete);
+    return counted.written;
+  }
+
   /// 不加密的匯出檔需要先確認(對話框);沒有確認就匯入時的訊息。
   static const plainNotApproved = '這是不加密的匯出檔，需要先確認才能匯入';
 
@@ -154,35 +183,61 @@ class ImportService {
       }
 
       progress?.call('檢查內容');
-      final archive = ZipDecoder().decodeStream(InputFileStream(zip.path));
-      // 安全檢查:路徑不能跳出資料夾、不能有絕對路徑;只能有 data.json 與 photos/{UUID}.jpg;
-      // 解開後的大小不能超過手機可用空間(這裡另外設一個保守的上限)。
-      var total = 0;
-      for (final entry in archive) {
-        final name = entry.name;
-        final ok = name == 'data.json' || RegExp(r'^photos/[0-9a-f\-]{36}\.jpg$').hasMatch(name);
-        if (!entry.isFile || !ok || p.isAbsolute(name) || name.contains('..')) {
-          throw const ImportProblem('檔案損壞或被修改過，無法匯入。');
+      final ParsedExport parsed;
+      final input = InputFileStream(zip.path);
+      try {
+        final Archive archive;
+        try {
+          // verify:每一項都核對 CRC,結構不對的 zip 直接丟例外,不會默默略過。
+          archive = ZipDecoder().decodeStream(input, verify: true);
+        } on FormatException {
+          throw const ImportProblem(broken);
         }
-        total += entry.size;
-      }
-      if (total > 4 * 1024 * 1024 * 1024) throw const ImportProblem('檔案太大，無法匯入。');
-      final dataEntry = archive.findFile('data.json');
-      if (dataEntry == null) throw const ImportProblem('檔案損壞或被修改過，無法匯入。');
-      final data = (jsonDecode(utf8.decode(dataEntry.readBytes()!)) as Map).cast<String, Object?>();
+        // 安全檢查:路徑不能跳出資料夾、不能有絕對路徑;只能有 data.json 與 photos/{UUID}.jpg;
+        // 解開後的大小不能超過手機可用空間(這裡另外設一個保守的上限)。先看 zip 宣告的大小擋掉明顯太大的,
+        // 解開時再數實際寫出的位元組([_unpack]):宣告的大小可以造假。
+        var total = 0;
+        for (final entry in archive) {
+          final name = entry.name;
+          final ok = name == 'data.json' || RegExp(r'^photos/[0-9a-f\-]{36}\.jpg$').hasMatch(name);
+          if (!entry.isFile || !ok || p.isAbsolute(name) || name.contains('..')) {
+            throw const ImportProblem('檔案損壞或被修改過，無法匯入。');
+          }
+          total += entry.size;
+        }
+        if (total > unpackedMax) throw const ImportProblem('檔案太大，無法匯入。');
+        final dataEntry = archive.findFile('data.json');
+        if (dataEntry == null) throw const ImportProblem('檔案損壞或被修改過，無法匯入。');
+        if (dataEntry.size > dataJsonMax) throw const ImportProblem('檔案太大，無法匯入。');
+        final dataBytes = OutputMemoryStream();
+        var written = _unpack(dataEntry, dataBytes, dataJsonMax);
+        final Map<String, Object?> data;
+        try {
+          data = (jsonDecode(utf8.decode(dataBytes.getBytes())) as Map).cast<String, Object?>();
+        } on FormatException {
+          throw const ImportProblem(broken);
+        } on TypeError {
+          throw const ImportProblem(broken);
+        }
 
-      final parsed = await upgradeAndParse(data, progress: progress);
-      for (final id in parsed.photoIds) {
-        if (archive.findFile('photos/$id.jpg') == null) throw const ImportProblem('檔案損壞或被修改過，無法匯入。');
+        parsed = await upgradeAndParse(data, progress: progress);
+        for (final id in parsed.photoIds) {
+          if (archive.findFile('photos/$id.jpg') == null) throw const ImportProblem('檔案損壞或被修改過，無法匯入。');
+        }
+        final photoEntries = archive.where((e) => e.name.startsWith('photos/')).length;
+        if (photoEntries != parsed.photoIds.length) throw const ImportProblem('檔案損壞或被修改過，無法匯入。');
+        for (final id in parsed.photoIds) {
+          final out = OutputFileStream(p.join(dir.path, '$id.jpg'));
+          try {
+            written += _unpack(archive.findFile('photos/$id.jpg')!, out, unpackedMax - written);
+          } finally {
+            await out.close();
+          }
+        }
+        await archive.clear();
+      } finally {
+        await input.close();
       }
-      final photoEntries = archive.where((e) => e.name.startsWith('photos/')).length;
-      if (photoEntries != parsed.photoIds.length) throw const ImportProblem('檔案損壞或被修改過，無法匯入。');
-      for (final id in parsed.photoIds) {
-        final out = OutputFileStream(p.join(dir.path, '$id.jpg'));
-        archive.findFile('photos/$id.jpg')!.writeContent(out);
-        await out.close();
-      }
-      await archive.clear();
       if (header != null) await zip.delete(); // 解密出來的暫存
 
       final matches = await _match(parsed);
@@ -380,4 +435,70 @@ class ImportService {
     }
     return parsed;
   }
+}
+
+/// 數寫出了多少位元組,超過上限就丟 [ArchiveLimitException](zip 函式庫一定會把它往外丟,不會吞掉)。
+class _Counted extends OutputStream {
+  _Counted(this.output, this.max) : super(byteOrder: output.byteOrder);
+
+  final OutputStream output;
+  final int max;
+  int written = 0;
+  bool exceeded = false;
+
+  void _add(int n) {
+    written += n;
+    if (written > max) {
+      exceeded = true;
+      throw ArchiveLimitException('more than $max bytes');
+    }
+  }
+
+  @override
+  int get length => output.length;
+
+  @override
+  void open() => output.open();
+
+  @override
+  Future<void> close() => output.close();
+
+  @override
+  void closeSync() => output.closeSync();
+
+  @override
+  bool get isOpen => output.isOpen;
+
+  @override
+  void clear() => output.clear();
+
+  @override
+  void flush() => output.flush();
+
+  @override
+  void writeByte(int value) {
+    _add(1);
+    output.writeByte(value);
+  }
+
+  @override
+  void writeBytes(List<int> bytes, {int? length}) {
+    _add(length ?? bytes.length);
+    output.writeBytes(bytes, length: length);
+  }
+
+  @override
+  void writeStream(InputStream stream) {
+    _add(stream.length);
+    output.writeStream(stream);
+  }
+
+  @override
+  void writeBackReference(int distance, int count) {
+    _add(count);
+    output.writeBackReference(distance, count);
+  }
+
+  @override
+  Uint8List subset(int start, [int? end]) => output.subset(start, end);
 }
