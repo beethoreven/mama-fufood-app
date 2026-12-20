@@ -14,6 +14,7 @@ import 'package:mama_fufood/services/export_service.dart';
 import 'package:mama_fufood/services/photo_service.dart';
 import 'package:mama_fufood/services/services.dart';
 import 'package:mama_fufood/ui/more/import_export_page.dart';
+import 'package:mama_fufood/ui/theme.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 
 import '../services/fake_cloud.dart';
@@ -250,6 +251,41 @@ void main() {
         await waitFor(tester, find.text('沒有確認，沒有匯入。'));
         expect(find.text('要匯入嗎？'), findsNothing);
         expect((await tester.runAsync(services.store.babies))!.map((b) => b.name), isNot(contains('三寶')));
+      });
+    });
+
+    testWidgets('點警告框外面等於取消；確認鈕是危險色', (tester) async {
+      picker.next = await plainFile(tester);
+      await onPage(tester, (services) async {
+        await tap(tester, find.widgetWithText(OutlinedButton, '匯入'));
+        await waitFor(tester, find.text('不加密的匯出檔'));
+        final ok = tester.widget<FilledButton>(find.widgetWithText(FilledButton, '匯入'));
+        final danger = Theme.of(tester.element(find.text('不加密的匯出檔'))).extension<AppColors>()!.danger;
+        expect(ok.style!.backgroundColor!.resolve({}), danger);
+        await tester.tapAt(const Offset(5, 5));
+        await settle(tester);
+        await waitFor(tester, find.text('沒有確認，沒有匯入。'));
+        expect(find.text('要匯入嗎？'), findsNothing);
+      });
+    });
+
+    testWidgets('第一次開啟頁：從匯出檔匯入不加密檔也跳警告，不要求登入', (tester) async {
+      picker.next = await plainFile(tester);
+      final s = scenarios.firstWhere((x) => x.name == 'first_baby');
+      late Services services;
+      await runScenario(tester, s, screens[2], 1.0, ignoreOverflow: true, seed: (sv) async => services = sv, check: () async {
+        await tap(tester, find.text('從匯出檔匯入'));
+        await waitFor(tester, find.text('不加密的匯出檔'));
+        expect(find.text('需要登入'), findsNothing);
+        await tester.enterText(find.byType(TextField), '匯入');
+        await tester.pump();
+        await tap(tester, find.widgetWithText(FilledButton, '匯入'));
+        await waitFor(tester, find.text('要匯入嗎？'));
+        await tap(tester, find.widgetWithText(FilledButton, '匯入'));
+        await waitFor(tester, find.text('匯入完成'));
+        expect(find.text('需要登入'), findsNothing);
+        expect(services.auth.signedIn, isFalse);
+        expect((await tester.runAsync(services.store.babies))!.map((b) => b.name), ['三寶']);
       });
     });
 

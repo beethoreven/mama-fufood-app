@@ -19,6 +19,7 @@ import 'feedback_service.dart';
 import 'housekeeping.dart';
 import 'import_service.dart';
 import 'photo_service.dart';
+import 'platform.dart';
 import 'sync_engine.dart';
 import 'transfer_step.dart';
 
@@ -145,7 +146,16 @@ class Services {
     );
     sync.onSynced = photos.processCloud;
     exporter = ExportService(store: store, photos: photos, appVersion: () => appVersion);
-    importer = ImportService(store: store, photos: photos, api: api, appVersion: () => appVersion);
+    importer = ImportService(
+      store: store,
+      photos: photos,
+      api: api,
+      appVersion: () => appVersion,
+      freeBytes: () async {
+        final mb = (await PlatformInfo.state())['storage_free_mb'];
+        return mb is int ? mb * 1024 * 1024 : null;
+      },
+    );
     feedback = FeedbackService(
       store: store,
       api: api,

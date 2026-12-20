@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -301,11 +300,8 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
         ),
       );
 
-  static Future<Uri?> _saveZip(File zip, String name) => FilePicker.saveFileFromStream(
-        fileName: name,
-        data: zip.openRead().map((chunk) => chunk is Uint8List ? chunk : Uint8List.fromList(chunk)),
-        mimeType: 'application/zip',
-      );
+  static Future<Uri?> _saveZip(File zip, String name) =>
+      FilePicker.saveFileFromStream(fileName: name, data: ExportService.chunks(zip), mimeType: 'application/zip');
 
   void _problem(String title, String message) => _problemDialog(context, title, message);
 
@@ -470,9 +466,9 @@ class _WithoutNames {
 /// 選到不加密的匯出檔:說明風險,輸入「匯入」才能按確定。
 Future<bool> _approvePlain(BuildContext context, String name) async {
   final controller = TextEditingController();
+  // 點對話框外面等於取消。
   final ok = await showDialog<bool>(
     context: context,
-    barrierDismissible: false,
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, setState) => AlertDialog(
         scrollable: true,
@@ -491,6 +487,7 @@ Future<bool> _approvePlain(BuildContext context, String name) async {
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
           FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: ctx.colors.danger, foregroundColor: ctx.colors.bg),
             onPressed: controller.text.trim() == '匯入' ? () => Navigator.pop(ctx, true) : null,
             child: const Text('匯入'),
           ),

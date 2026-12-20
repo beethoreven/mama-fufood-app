@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
@@ -75,12 +76,32 @@ enum ImportKind { encrypted, plain, other }
 /// 不加密的匯出檔(zip,沒有檔頭)只在呼叫的一方明確說使用者確認過([prepare] 的 plainApproved)時才收;
 /// 不用登入、不找金鑰,解開之後的檢查與加密檔完全相同。
 class ImportService {
-  ImportService({required this.store, required this.photos, required this.api, required this.appVersion});
+  ImportService({required this.store, required this.photos, required this.api, required this.appVersion, this.freeBytes});
 
   final Store store;
   final PhotoService photos;
   final ApiClient api;
   final String Function() appVersion;
+
+  /// 手機的可用空間(位元組);讀不到回 null。
+  final Future<int?> Function()? freeBytes;
+
+  /// 匯入之後手機上至少要留下的空間(資料庫與其他東西要用)。
+  static const keepFree = 100 * 1024 * 1024;
+
+  static const tooBig = '檔案太大，無法匯入。';
+  static const noRoom = '手機的空間不足，請先騰出空間再試。';
+
+  /// 這次最多可以解開多少:可用空間減 [keepFree]。讀不到可用空間時是 null(只靠固定的上限與手機寫不進去時停)。
+  Future<int?> _roomToUnpack() async {
+    try {
+      final free = await freeBytes?.call();
+      return free == null ? null : max(0, free - keepFree);
+    } catch (e) {
+      AppLog.warn('import.free_room_unknown', {'type': e.runtimeType.toString()});
+      return null;
+    }
+  }
 
   static int _cmp(String a, String b) {
     List<int> parts(String v) => v.split('.').map((x) => int.tryParse(x) ?? 0).toList();
@@ -98,6 +119,9 @@ class ImportService {
   /// 解開的內容比 zip 宣告的多,或超過上限:停下來,不再寫。
   static const incomplete = '檔案內容不完整，無法匯入。';
 
+  /// zip 裡最多幾個項目(每一項都算)。
+  static const entriesMax = 100000;
+
   /// 解開後全部加起來的上限。
   static const unpackedMax = 4 * 1024 * 1024 * 1024;
 
@@ -105,18 +129,18 @@ class ImportService {
   @visibleForTesting
   static int dataJsonMax = 64 * 1024 * 1024;
 
-  /// 解開一項寫到 [out],邊寫邊數,超過 [max] 位元組就停。回傳寫了多少。
-  /// zip 函式庫本身也不讓一項解出比宣告的大小更多的內容(ArchiveLimitException)。
-  static int _unpack(ArchiveFile entry, OutputStream out, int max) {
-    final counted = _Counted(out, max);
+  /// 解開一項寫到 [out],邊寫邊數,超過 [most] 位元組就停,說 [over]。回傳寫了多少。
+  /// zip 函式庫本身也不讓一項解出比宣告的大小更多的內容(ArchiveLimitException):說 [incomplete]。
+  static int _unpack(ArchiveFile entry, OutputStream out, int most, {required String over}) {
+    final counted = _Counted(out, most);
     try {
       entry.writeContent(counted);
     } on ArchiveLimitException {
-      throw const ImportProblem(incomplete);
+      throw ImportProblem(counted.exceeded ? over : incomplete);
     } on FormatException {
-      throw ImportProblem(counted.exceeded ? incomplete : broken);
+      throw ImportProblem(counted.exceeded ? over : broken);
     }
-    if (counted.exceeded) throw const ImportProblem(incomplete);
+    if (counted.exceeded) throw ImportProblem(over);
     return counted.written;
   }
 
@@ -196,21 +220,30 @@ class ImportService {
         // 安全檢查:路徑不能跳出資料夾、不能有絕對路徑;只能有 data.json 與 photos/{UUID}.jpg;
         // 解開後的大小不能超過手機可用空間(這裡另外設一個保守的上限)。先看 zip 宣告的大小擋掉明顯太大的,
         // 解開時再數實際寫出的位元組([_unpack]):宣告的大小可以造假。
+        // 項目數有固定的上限(每一項都算,包含下面略過的與 0 位元組的):只列清單還沒解開任何東西。
+        if (archive.length > entriesMax) throw const ImportProblem(incomplete);
         var total = 0;
         for (final entry in archive) {
           final name = entry.name;
+          // Mac 的 Finder 壓縮時替每個檔多放一個 __MACOSX/._<檔名>:不解開、也不當成照片。
+          // 資料夾項目 photos/ 也是 Finder 會放的,本身沒有內容。
+          if (name.startsWith('__MACOSX/') || (!entry.isFile && name == 'photos/')) continue;
           final ok = name == 'data.json' || RegExp(r'^photos/[0-9a-f\-]{36}\.jpg$').hasMatch(name);
           if (!entry.isFile || !ok || p.isAbsolute(name) || name.contains('..')) {
             throw const ImportProblem('檔案損壞或被修改過，無法匯入。');
           }
           total += entry.size;
         }
-        if (total > unpackedMax) throw const ImportProblem('檔案太大，無法匯入。');
+        if (total > unpackedMax) throw const ImportProblem(tooBig);
+        final room = await _roomToUnpack();
+        if (room != null && total > room) throw const ImportProblem(noRoom);
+        final most = room == null ? unpackedMax : min(unpackedMax, room);
+        final overMost = room != null && room < unpackedMax ? noRoom : tooBig;
         final dataEntry = archive.findFile('data.json');
         if (dataEntry == null) throw const ImportProblem('檔案損壞或被修改過，無法匯入。');
-        if (dataEntry.size > dataJsonMax) throw const ImportProblem('檔案太大，無法匯入。');
+        if (dataEntry.size > dataJsonMax) throw const ImportProblem(tooBig);
         final dataBytes = OutputMemoryStream();
-        var written = _unpack(dataEntry, dataBytes, dataJsonMax);
+        var written = _unpack(dataEntry, dataBytes, min(dataJsonMax, most), over: tooBig);
         final Map<String, Object?> data;
         try {
           data = (jsonDecode(utf8.decode(dataBytes.getBytes())) as Map).cast<String, Object?>();
@@ -224,12 +257,12 @@ class ImportService {
         for (final id in parsed.photoIds) {
           if (archive.findFile('photos/$id.jpg') == null) throw const ImportProblem('檔案損壞或被修改過，無法匯入。');
         }
-        final photoEntries = archive.where((e) => e.name.startsWith('photos/')).length;
+        final photoEntries = archive.where((e) => e.isFile && e.name.startsWith('photos/')).length;
         if (photoEntries != parsed.photoIds.length) throw const ImportProblem('檔案損壞或被修改過，無法匯入。');
         for (final id in parsed.photoIds) {
           final out = OutputFileStream(p.join(dir.path, '$id.jpg'));
           try {
-            written += _unpack(archive.findFile('photos/$id.jpg')!, out, unpackedMax - written);
+            written += _unpack(archive.findFile('photos/$id.jpg')!, out, most - written, over: overMost);
           } finally {
             await out.close();
           }

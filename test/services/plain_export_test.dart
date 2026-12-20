@@ -19,6 +19,7 @@ import 'package:mama_fufood/services/export_format.dart';
 import 'package:mama_fufood/services/export_service.dart';
 import 'package:mama_fufood/services/import_service.dart';
 import 'package:mama_fufood/services/photo_service.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 
 import 'fake_cloud.dart';
@@ -301,6 +302,47 @@ void main() {
     });
   });
 
+  test('存檔時一段 1 MiB', () async {
+    final f = File('${root.path}/big.bin')..writeAsBytesSync(List.filled(2 * 1024 * 1024 + 512 * 1024, 5));
+    final sizes = [await for (final c in ExportService.chunks(f)) c.length];
+    expect(sizes, [1024 * 1024, 1024 * 1024, 512 * 1024]);
+  });
+
+  group('工作資料夾刪不掉：只記下來，已經完成的匯出不能說成失敗', () {
+    /// 讓暫存資料夾(工作資料夾的上一層)不能刪東西,做完 [body] 再改回來。
+    Future<T> locked<T>(Future<T> Function(void Function() lock) body) async {
+      final tmpRoot = '${root.path}/tmp';
+      try {
+        return await body(() => Process.runSync('chmod', ['555', tmpRoot]));
+      } finally {
+        Process.runSync('chmod', ['755', tmpRoot]);
+      }
+    }
+
+    test('不加密匯出', () async {
+      final out = File('${root.path}/out.zip');
+      final done = await locked((lock) => exporter().runPlain(
+          download: false,
+          save: (zip, name) async {
+            await zip.copy(out.path);
+            lock();
+            return Uri.file(out.path);
+          }));
+      expect(done, isNotNull);
+      expect(left(), isNotEmpty, reason: '真的沒刪掉(下次開 App 時清)');
+      await const CacheLeftovers().sweep();
+      expect(left(), isEmpty);
+    });
+
+    test('一般匯出', () async {
+      final done = await locked((lock) => exporter().run(cloud, progress: (step) {
+            if (step == '驗證') lock();
+          }));
+      expect(cloud.files.values.where((e) => e.name == done.fileName), hasLength(1));
+      expect(left(), isNotEmpty);
+    });
+  });
+
   group('暫存的 zip 一定刪掉', () {
     test('存檔畫面按取消：回傳 null（沒有存檔），暫存已刪', () async {
       var existed = false;
@@ -421,9 +463,65 @@ void main() {
         await expectRefused(_declare(zipWith(photoBytes: 100 * 1024), 'photos/$local.jpg', 10), ImportService.incomplete);
       });
 
+      test('解開後會讓手機剩不到 100 MB：說空間不足；讀不到可用空間時不設這個上限', () async {
+        final big = zipWith(photoBytes: 200 * 1024);
+        final f = File('${root.path}/room.zip')..writeAsBytesSync(big);
+        ImportService withFree(Future<int?> Function() free) =>
+            ImportService(store: store, photos: photos, api: _NoApi(), appVersion: () => '3.8.0', freeBytes: free);
+        await expectLater(withFree(() async => ImportService.keepFree + 100 * 1024).prepare(f, null, plainApproved: true),
+            throwsA(isA<ImportProblem>().having((e) => e.message, 'message', ImportService.noRoom)));
+        await expectLater(withFree(() async => 10).prepare(f, null, plainApproved: true),
+            throwsA(isA<ImportProblem>().having((e) => e.message, 'message', ImportService.noRoom)));
+        for (final free in <Future<int?> Function()>[
+          () async => ImportService.keepFree + 10 * 1024 * 1024,
+          () async => null,
+          () async => throw StateError('讀不到'),
+        ]) {
+          await withFree(free).cleanup(await withFree(free).prepare(f, null, plainApproved: true));
+        }
+      });
+
+      test('照片宣告的大小造假：有可用空間的上限時，一樣解到宣告的大小就停', () async {
+        final lying = _declare(zipWith(photoBytes: 300 * 1024), 'photos/$local.jpg', 10);
+        final f = File('${root.path}/lying.zip')..writeAsBytesSync(lying);
+        final importer = ImportService(
+            store: store, photos: photos, api: _NoApi(), appVersion: () => '3.8.0', freeBytes: () async => ImportService.keepFree + 100 * 1024);
+        await expectLater(importer.prepare(f, null, plainApproved: true),
+            throwsA(isA<ImportProblem>().having((e) => e.message, 'message', ImportService.incomplete)));
+      });
+
       test('data.json 超過上限：拒絕', () async {
         ImportService.dataJsonMax = 1000;
-        await expectRefused(zipWith(padding: 2000), '檔案太大，無法匯入。');
+        await expectRefused(zipWith(padding: 2000), ImportService.tooBig);
+      });
+
+      test('Mac Finder 壓縮的 zip：__MACOSX/ 底下的項目與 photos/ 資料夾項目略過，照樣匯入', () async {
+        // AppleDouble 檔頭(內容不重要,只要不是照片)。
+        final appleDouble = [0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00, ...List.filled(200, 0x20)];
+        final finder = Archive()
+          ..addFile(ArchiveFile.string('data.json', jsonEncode(data)))
+          ..addFile(ArchiveFile.directory('photos/'))
+          ..addFile(ArchiveFile.bytes('photos/$local.jpg', [1, 2, 3]))
+          ..addFile(ArchiveFile.bytes('photos/$cloudOnly.jpg', [7, 7, 7]))
+          ..addFile(ArchiveFile.directory('__MACOSX/'))
+          ..addFile(ArchiveFile.bytes('__MACOSX/._data.json', appleDouble))
+          ..addFile(ArchiveFile.directory('__MACOSX/photos/'))
+          ..addFile(ArchiveFile.bytes('__MACOSX/photos/._$local.jpg', appleDouble))
+          ..addFile(ArchiveFile.bytes('__MACOSX/photos/._$cloudOnly.jpg', const []));
+        final f = File('${root.path}/finder.zip')..writeAsBytesSync(ZipEncoder().encodeBytes(finder));
+        final plan = await importer.prepare(f, null, plainApproved: true);
+        expect(plan.parsed.photoIds, {local, cloudOnly});
+        final unpacked = [for (final e in plan.dir.listSync(recursive: true)) p.basename(e.path)]..sort();
+        expect(unpacked, ['$cloudOnly.jpg', '$local.jpg']..sort(), reason: '__MACOSX 的項目沒有解出來');
+        await importer.cleanup(plan);
+      });
+
+      test('項目超過 100000 個（略過的、0 位元組的都算）：拒絕', () async {
+        final many = copyWithin(data, extra: 100000 - 3 + 1);
+        await expectRefused(many, ImportService.incomplete);
+        final atLimit = copyWithin(data, extra: 100000 - 3);
+        final f = File('${root.path}/limit.zip')..writeAsBytesSync(atLimit);
+        await importer.cleanup(await importer.prepare(f, null, plainApproved: true));
       });
 
       test('結構不對的 zip、被截斷的 zip：說檔案損壞或內容不完整，不是一般錯誤', () async {
@@ -454,4 +552,19 @@ Uint8List _declare(Uint8List zip, String name, int size) {
   }
   expect(patched, 2, reason: '本地檔頭與中央目錄各一處');
   return out;
+}
+
+/// data.json、兩張照片,再加 [extra] 個 0 位元組的 __MACOSX 項目。
+Uint8List copyWithin(Map<String, Object?> data, {required int extra}) {
+  const local = '9d8e7f6a-5b4c-4d3e-8f2a-1b0c9d8e7f6a';
+  const cloudOnly = '1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d';
+  final a = Archive()
+    ..addFile(ArchiveFile.string('data.json', jsonEncode(data)))
+    ..addFile(ArchiveFile.bytes('photos/$local.jpg', [1, 2, 3]))
+    ..addFile(ArchiveFile.bytes('photos/$cloudOnly.jpg', [7, 7, 7]));
+  for (var i = 0; i < extra; i++) {
+    // 不壓縮:一般的寫法逐項嘗試壓縮,十萬項要好幾十秒。
+    a.addFile(ArchiveFile.noCompress('__MACOSX/._$i', 0, const []));
+  }
+  return ZipEncoder().encodeBytes(a);
 }

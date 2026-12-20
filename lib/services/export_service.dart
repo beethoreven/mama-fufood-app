@@ -109,6 +109,30 @@ class ExportService {
     };
   }
 
+  /// 刪掉工作資料夾。刪不掉只記下來:匯出本身已經有結果(存好了也不能說成失敗);留下的在下次開 App 時
+  /// 由 [CacheLeftovers.sweep] 清掉。
+  static Future<void> _removeWorkDir(Directory tmp) async {
+    try {
+      if (await tmp.exists()) await tmp.delete(recursive: true);
+    } catch (e) {
+      AppLog.warn('export.tmp_cleanup_failed', {'type': e.runtimeType.toString()});
+    }
+  }
+
+  /// [file] 一段 1 MiB 讀出來(存檔外掛每一段要過一次 Android 的通道,檔案串流自己的 64 KB 會變成好幾千次)。
+  static Stream<Uint8List> chunks(File file) async* {
+    final raf = await file.open();
+    try {
+      while (true) {
+        final chunk = await raf.read(1024 * 1024);
+        if (chunk.isEmpty) break;
+        yield chunk;
+      }
+    } finally {
+      await raf.close();
+    }
+  }
+
   Future<Directory> _workDir() async {
     final tmp = Directory(p.join((await getTemporaryDirectory()).path, '${CacheLeftovers.exportPrefix}${DateTime.now().millisecondsSinceEpoch}'));
     await tmp.create(recursive: true);
@@ -286,7 +310,7 @@ class ExportService {
       }
       throw ExportProblem(e.message);
     } finally {
-      if (await tmp.exists()) await tmp.delete(recursive: true);
+      await _removeWorkDir(tmp);
     }
   }
 
@@ -332,7 +356,7 @@ class ExportService {
       final why = e is CloudError && !e.mayRecover ? '${e.message}，這次沒有匯出。' : '有照片無法從雲端下載，這次沒有匯出。請確認網路後再試。';
       throw ExportProblem('$why$phoneOnlyHint');
     } finally {
-      if (await tmp.exists()) await tmp.delete(recursive: true);
+      await _removeWorkDir(tmp);
     }
   }
 }
