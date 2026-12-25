@@ -11,7 +11,7 @@ import 'constants.dart';
 /// 手機上的結構化記錄檔。只存在 App 私有空間,不會自動上傳;
 /// 使用者主動送出「遇到問題」的意見回饋時才附上。
 ///
-/// ★ 白名單寫法:只收事件代碼、數字與選項值,不收自由文字;錯誤訊息先遮蔽再截斷。
+/// ★ 白名單寫法:只收事件代碼、數字與選項值,不收自由文字;錯誤訊息只留說明(見 [reason]),先遮蔽再截斷。
 ///   不記寶寶名稱、備註與紀錄內容(連吃了哪種食材都不記)。
 /// - 同一個錯誤連續重複時只記一筆加上次數,避免錯誤迴圈把一週的記錄洗掉。
 /// - 只保留 7 天;記錄檔總共 2 MB 上限,超過時先刪最舊的。
@@ -55,7 +55,7 @@ abstract final class AppLog {
     _log('error', code, {
       ...fields,
       'type': error.runtimeType.toString(),
-      'msg': redact(error.toString()),
+      'msg': redact(reason(error)),
       if (stack != null) 'stack': _shortStack(stack),
     }, allowText: true);
   }
@@ -150,6 +150,17 @@ abstract final class AppLog {
     }
   }
 
+  /// 測試用:換一個資料夾重新開始;null 是不寫檔。
+  @visibleForTesting
+  static Future<void> debugRestart(String? noBackupDir) async {
+    await _writing;
+    _dir = null;
+    _pending.clear();
+    _lastKey = null;
+    _repeat = 0;
+    if (noBackupDir != null) await init(noBackupDir);
+  }
+
   /// 最近 7 天的記錄(送意見回饋用)。
   static Future<List<Map<String, Object?>>> recent() async {
     await _writing;
@@ -169,10 +180,27 @@ abstract final class AppLog {
     return out;
   }
 
+  static final _databaseError = RegExp(r'SqliteException\(\d+\)');
+
+  /// 錯誤的說明,不含資料本身。
+  ///
+  /// ★ 資料庫的錯誤訊息會附上整句 SQL 和當時要寫入的值(寶寶名稱、備註),FormatException 會附上讀不懂的那段
+  ///   原文。遮蔽只認得固定的樣式與已經存在的寶寶名稱,認不出這些(例如正在新增、改名或匯入的寶寶)。所以前者
+  ///   只留錯誤代碼(例如 13 是空間已滿),後者只留說明。
+  static String reason(Object error) {
+    if (error is FormatException) return error.message;
+    final text = error.toString();
+    if (!text.contains('SqliteException(')) return text;
+    return {for (final m in _databaseError.allMatches(text)) m[0]!}.join(', ');
+  }
+
   static String _shortStack(StackTrace stack) =>
       stack.toString().split('\n').where((l) => l.trim().isNotEmpty).take(25).map(redact).join('\n');
 
-  static final _email = RegExp(r'[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}');
+  // ★ 以「一長串字」開頭的樣式不能沒有限制(這裡和 _fileName):每個字都會當成開頭,各往後找一遍,沒有空白的
+  //   一萬多字就要好幾秒。@ 前面最多 64 字是 Email 的規格。這裡不能像 _fileName 一樣看前一個字:兩個 Email
+  //   緊接在一起時,第二個會漏掉。
+  static final _email = RegExp(r'[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}');
   static final _jwt = RegExp(r'eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+');
   static final _token = RegExp(r'\b(?:ya29|1//)[A-Za-z0-9_\-.]+');
   static final _bearer = RegExp(r'(Bearer\s+)\S+', caseSensitive: false);
@@ -183,7 +211,10 @@ abstract final class AppLog {
       r'(?<![\w(])\(?0\d{1,2}\)?[-\s]?\d{3,4}[-\s]?\d{4}(?!\d)');
   // Android ID 這類 16 位十六進位的裝置識別碼。
   static final _deviceId = RegExp(r'\b[0-9a-fA-F]{16}\b');
-  static final _fileName = RegExp(r'[^\s/\\:"]+\.(mff|jpg|jpeg|png|json|zip|sqlite)\b', caseSensitive: false);
+  // 只從一串字的第一個字開始找;一串裡有副檔名的話,從頭就找得到。
+  static final _fileName = RegExp(
+      r'(?<![^\s/\\:"])[^\s/\\:"]+\.(mff|jpg|jpeg|png|webp|gif|heic|heif|json|zip|sqlite)\b',
+      caseSensitive: false);
   static final _ip = RegExp(r'\b\d{1,3}(?:\.\d{1,3}){3}\b');
   // 雲端硬碟的檔案編號這類長字串;紀錄的 UUID 保留(除錯需要),所以排除 UUID 的形狀。
   // 前後都要是整段字串的邊界(不能接在字母、數字、- 後面),否則 UUID 第一段之後的 27 個字會被當成檔案編號。
@@ -211,5 +242,23 @@ abstract final class AppLog {
         .replaceAll(_deviceId, '[id]')
         .replaceAll(_driveId, '[id]');
     return t.length > 300 ? '${t.substring(0, 300)}…' : t;
+  }
+}
+
+/// 記錄用:例外的說明裡拿掉選到的檔案的路徑與檔名(檔名可能是任何東西,記錄的遮蔽只認得常見的副檔名)。
+class ErrorWithoutNames {
+  ErrorWithoutNames(this.error, this.names);
+
+  final Object error;
+  final List<String> names;
+
+  @override
+  String toString() {
+    var text = AppLog.reason(error);
+    for (final name in [...names]..sort((a, b) => b.length - a.length)) {
+      if (name.isNotEmpty) text = text.replaceAll(name, '[檔名]');
+    }
+    // 記錄的 type 欄位會是這個類別:原本的類型放在說明前面。
+    return '${error.runtimeType}: $text';
   }
 }

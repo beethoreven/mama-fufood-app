@@ -36,6 +36,7 @@ class FeedbackDraft {
   final Map<String, Object?> body;
 
   /// 確認畫面列出的項目(類別、主要數值、記錄檔大小)。
+  /// ★ 送出的每一個欄位都要有一項,隱私權政策第三條也要寫到(test/services/feedback_content_test.dart 會檢查)。
   final List<(String, String)> items;
 
   String get id => body['id'] as String;
@@ -196,13 +197,30 @@ class FeedbackService {
       'snapshot': snapshot,
       'attachment': attachment,
     };
+    final display = snapshot['display']! as Map<String, Object?>;
+    String version(String name) => datasets[name] == 'built-in' ? 'App 內建' : datasets[name]!;
+    final waiting = (summary['pending_records']! as int) + (summary['pending_photos']! as int);
     final items = <(String, String)>[
       ('類型', kind.label),
       ('描述', '${charCount(description.trim())} 字'),
       ('你的 Email', '從登入的 Google 帳號取得，用來回覆你'),
+      ('意見回饋編號', (body['id']! as String).substring(0, 8)),
+      ('手機的時間', (body['device_time']! as String).replaceFirst('T', ' ')),
+      ('安裝 ID', '第一次開啟 App 時隨機產生，用來區分同一個帳號的不同手機'),
       ('App 版本', '${appVersion()}(${buildNumber()})'),
+      ('公用資料版本', '食材 ${version('food_list')}、單位 ${version('units')}'),
       ('手機', '${body['device_model']},${body['os_version']}'),
-      ('設定摘要', '寶寶 ${summary['babies']} 個、紀錄 ${summary['records']} 筆、照片 ${summary['photos']} 張（只有數量）'),
+      (
+        '螢幕與語言',
+        '${display['width_dp']}×${display['height_dp']}，像素密度 ${_short(display['density'])}，'
+            '系統字級 ${_short(display['font_scale'])} 倍，深色模式${display['dark_mode'] == true ? '開啟' : '關閉'}，'
+            '語言 ${display['locale']}'
+      ),
+      (
+        '設定摘要',
+        '週起始日、主題、雲端開關與登入狀態；寶寶 ${summary['babies']} 個、紀錄 ${summary['records']} 筆、'
+            '照片 ${summary['photos']} 張、待上傳 $waiting 項（只有數量）'
+      ),
       if (kind == FeedbackKind.problem) ...[
         ('手機狀態', '剩餘空間、電量、網路類型等'),
         ('雲端狀態', '同步是否成功、最後一次檢查的結果'),
@@ -211,6 +229,9 @@ class FeedbackService {
     ];
     return FeedbackDraft(kind: kind, description: description, body: body, items: items, sub: auth.user?.sub);
   }
+
+  /// 最多兩位小數,尾巴的 0 不寫:2.625 → 2.63、3.0 → 3。
+  static String _short(Object? v) => (v! as num).toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
 
   /// 記錄檔、logcat 摘錄、上次結束原因,壓縮後 ≤ 1 MB(超過就從最舊的記錄開始捨棄)。
   Future<List<int>> _logBundle() async {

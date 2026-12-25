@@ -1,5 +1,11 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mama_fufood/core/log.dart';
+import 'package:mama_fufood/data/database.dart';
 
 /// 送出的診斷資料(錯誤訊息、堆疊、logcat、追蹤摘要)送出前要遮蔽的個人資料與憑證。
 void main() {
@@ -19,6 +25,8 @@ void main() {
     ('Bearer', 'Authorization: Bearer abc.def', 'abc.def'),
     ('網址的查詢參數', 'GET https://x.example/api?token=abc', 'token=abc'),
     ('檔名', 'open 小寶_20261023.mff failed', '小寶_20261023'),
+    ('照片的檔名（heic）', 'open 生日派對.heic failed', '生日派對'),
+    ('緊接在一起的兩個 Email', 'to a@example.com1b@example.com', 'b@example.com'),
     ('引號內的文字', 'parse "嘴巴有點紅" failed', '嘴巴有點紅'),
     ('IP', 'connect 192.168.1.20 refused', '192.168.1.20'),
     ('雲端硬碟的檔案編號', 'file 1AbCdEfGhIjKlMnOpQrStUvWxYz0123 missing', '1AbCdEfGhIjKlMnOpQrStUvWxYz0123'),
@@ -60,4 +68,55 @@ void main() {
   });
 
   test('超過 300 字截斷', () => expect(AppLog.redact('字' * 400).length, 301));
+
+  test('很長、沒有空白的內容：時間只隨長度增加', () {
+    final watch = Stopwatch()..start();
+    AppLog.redact('a' * 200000);
+    AppLog.redact('字' * 200000);
+    expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
+  });
+
+  group('錯誤記錄不留下資料本身', () {
+    late Directory dir;
+    setUp(() async {
+      AppLog.babyNames = const []; // 正在新增的寶寶還不在遮蔽的清單裡
+      dir = Directory.systemTemp.createTempSync('mff_log_');
+      await AppLog.debugRestart(dir.path);
+    });
+    tearDown(() async {
+      await AppLog.debugRestart(null);
+      dir.deleteSync(recursive: true);
+    });
+
+    /// 記下 [error] 之後,記錄檔裡的說明。
+    Future<Object?> logged(Object error) async {
+      AppLog.error('test.error', error);
+      return (await AppLog.recent()).last['msg'];
+    }
+
+    test('資料庫寫不進去：只留錯誤代碼，不留正在寫入的寶寶名稱', () async {
+      final db = AppDb(NativeDatabase.memory());
+      addTearDown(db.close);
+      Future<void> add() => db.into(db.babies).insert(
+          BabiesCompanion.insert(seq: const Value(1), name: '小南瓜', createdAt: 0, updatedAt: 0));
+      await add();
+      final error = await add().then<Object?>((_) => null, onError: (Object e) => e);
+      expect('$error', contains('小南瓜'), reason: '資料庫套件的錯誤訊息裡真的有要寫入的值');
+      expect(await logged(error!), matches(r'^SqliteException\(\d+\)$'));
+    });
+
+    test('讀不懂的檔案：只留說明，不留檔案內容與檔名', () async {
+      Object? error;
+      try {
+        jsonDecode('{"name": "小南瓜", "note": 嘴巴有點紅}');
+      } catch (e) {
+        error = e;
+      }
+      expect('$error', contains('嘴巴有點紅'), reason: '例外的說明裡真的有原文片段');
+      expect(await logged(error!), 'Unexpected character');
+      expect(await logged(ErrorWithoutNames(error, const ['小南瓜的紀錄'])), 'FormatException: Unexpected character');
+      expect(await logged(ErrorWithoutNames(const FileSystemException('cannot read', '/x/小南瓜的紀錄'), const ['小南瓜的紀錄'])),
+          isNot(contains('小南瓜')));
+    });
+  });
 }

@@ -422,7 +422,7 @@ Future<void> importFlow(BuildContext context, WidgetRef ref, void Function(Strin
   } on ImportProblem catch (e) {
     context.mounted ? _problemDialog(context, '沒有匯入', e.message) : say('沒有匯入：${e.message}');
   } catch (e, st) {
-    AppLog.error('import.error', _WithoutNames(e, [...paths, for (final f in picked) f.name]), st);
+    AppLog.error('import.error', ErrorWithoutNames(e, [...paths, for (final f in picked) f.name]), st);
     if (!context.mounted) {
       // 紀錄的寫入在同一個交易裡,失敗時手機上的紀錄不變。
       say('匯入沒有成功，手機上的紀錄沒有改變，請再試一次。');
@@ -442,24 +442,6 @@ Future<void> importFlow(BuildContext context, WidgetRef ref, void Function(Strin
     }
     setStep(null);
     transfer.end();
-  }
-}
-
-/// 記錄用:例外的說明裡拿掉選到的檔案的路徑與檔名(檔名可能是任何東西,記錄的遮蔽只認得常見的副檔名)。
-class _WithoutNames {
-  _WithoutNames(this.error, this.names);
-
-  final Object error;
-  final List<String> names;
-
-  @override
-  String toString() {
-    var text = error.toString();
-    for (final name in [...names]..sort((a, b) => b.length - a.length)) {
-      if (name.isNotEmpty) text = text.replaceAll(name, '[檔名]');
-    }
-    // 記錄的 type 欄位會是這個類別:原本的類型放在說明前面。
-    return '${error.runtimeType}: $text';
   }
 }
 

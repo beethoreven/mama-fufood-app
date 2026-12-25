@@ -119,7 +119,8 @@ Google 的 ID Token 大約一小時就過期，不能當長期憑證。所以登
 ### 診斷記錄與當機捕捉
 
 - 記錄檔只收事件代碼、數字與選項值，不收自由文字；不記寶寶名稱、備註與紀錄內容（連吃了哪種食材都不記）。只保留 7 天、總共 2 MB。
-- 使用者在意見回饋選「遇到問題」才附上記錄檔、系統記錄摘錄與上次異常結束的原因。送出前在手機上遮蔽 Email、登入憑證、網址的查詢參數、檔名、引號內的文字、寶寶名稱、帳號的顯示名稱、電話、IP、裝置識別碼、雲端硬碟的檔案編號（`AppLog.redact`，有測試）。
+- 使用者在意見回饋選「遇到問題」才附上記錄檔、系統記錄摘錄與上次異常結束的原因。送出前在手機上遮蔽 Email、登入憑證、網址的查詢參數、檔名、引號內的文字、寶寶名稱、帳號的顯示名稱、電話、IP、裝置識別碼、雲端硬碟的檔案編號（`AppLog.redact`，有測試）。資料庫的錯誤只記代碼，不記當時要寫入的值；檔案讀不懂時只記說明，不記原文。
+- 意見回饋送出的每一個欄位，送出前的確認畫面與隱私權政策都要有寫；多送一個欄位而沒有寫，`test/services/feedback_content_test.dart` 會失敗。
 - 機型、電量、網路類型、儲存空間這些除錯資訊由 App 自己的原生程式取得（`DiagnosticsChannel.kt`），只取需要的那幾項；**不取** IMEI、序號、廣告 ID、位置、其他 App 清單。原生層當機寫進一個檔，下次開啟時讀出來。
 - 最低支援 Android 11（API 30）：選的 emoji 要 Android 11 才能完整顯示，讀「上次結束原因」（`ApplicationExitInfo`）也要 Android 11。
 - 除錯工具（故意當機、故意無回應）只在 debug 版出現，release 版在編譯時就移除。
@@ -414,7 +415,8 @@ The admin console can set a "minimum usable version". While blocked:
 ### Diagnostic Logs and Crash Capture
 
 - The log only records event codes, numbers and option values, never free text; it doesn't record baby names, notes or record content (not even which food was eaten). It keeps 7 days and 2 MB in total.
-- The log, a system-log excerpt and the reason for the last abnormal exit are attached only when the user chooses "I ran into a problem" in feedback. Before sending, the phone redacts emails, credentials, URL query parameters, file names, quoted text, baby names, account display names, phone numbers, IPs, device identifiers and Drive file IDs (`AppLog.redact`, covered by tests).
+- The log, a system-log excerpt and the reason for the last abnormal exit are attached only when the user chooses "I ran into a problem" in feedback. Before sending, the phone redacts emails, credentials, URL query parameters, file names, quoted text, baby names, account display names, phone numbers, IPs, device identifiers and Drive file IDs (`AppLog.redact`, covered by tests). For a database error only the code is logged, never the values being written; for a file that can't be read only the description, never the text.
+- Every field sent with feedback has to be listed on the confirmation screen and in the privacy policy; `test/services/feedback_content_test.dart` fails when one is sent without being listed.
 - Debug information such as device model, battery, network type and storage is read by the app's own native code (`DiagnosticsChannel.kt`), limited to those few items; it does **not** read the IMEI, serial number, advertising ID, location or the list of other apps. Native crashes are written to a file and read back on the next launch.
 - The minimum is Android 11 (API 30): the chosen emoji need Android 11 to display fully, and reading the "last exit reason" (`ApplicationExitInfo`) also needs Android 11.
 - Debug tools (deliberate crash, deliberate hang) only appear in debug builds and are removed from release builds at compile time.
