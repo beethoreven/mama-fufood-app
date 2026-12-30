@@ -13,6 +13,7 @@ import '../../data/store.dart';
 import '../../domain/catalog.dart';
 import '../../domain/judgement.dart';
 import '../../domain/record.dart';
+import '../../services/photo_album.dart';
 import '../../services/photo_service.dart';
 import '../../state/providers.dart';
 import '../theme.dart';
@@ -501,25 +502,7 @@ class _RecordDialogState extends ConsumerState<RecordDialog> {
     final service = ref.read(servicesProvider).photos;
     final remove = await showDialog<bool>(
       context: context,
-      builder: (ctx) => Dialog(
-        insetPadding: const EdgeInsets.all(12),
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          ClipRRect(
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(Radii.card)),
-            child: PhotoThumb(photo: p, service: service, fit: BoxFit.contain),
-          ),
-          Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-            // 修改中:先從草稿拿掉,按「儲存」才生效。檢視中:確認後直接從紀錄刪掉(不用先按「修改」)。
-            if (!_readOnly) TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('移除這張照片')),
-            if (_readOnly)
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: Text('刪除這張照片', style: TextStyle(color: context.colors.danger)),
-              ),
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('關閉')),
-          ]),
-        ]),
-      ),
+      builder: (_) => _PhotoView(photo: p, service: service, readOnly: _readOnly),
     );
     if (remove != true || !mounted) return;
     if (!_readOnly) {
@@ -733,6 +716,66 @@ class _RecordDialogState extends ConsumerState<RecordDialog> {
     AppLog.info('record.deleted');
     services.sync.requestSoon();
   }
+}
+
+/// 點開的一張照片。回傳 true:使用者要拿掉這張。
+class _PhotoView extends StatefulWidget {
+  const _PhotoView({required this.photo, required this.service, required this.readOnly});
+
+  final DraftPhoto photo;
+  final PhotoService service;
+  final bool readOnly;
+
+  @override
+  State<_PhotoView> createState() => _PhotoViewState();
+}
+
+class _PhotoViewState extends State<_PhotoView> {
+  bool _saving = false;
+
+  /// 存到相簿的結果。寫在這個視窗裡:提示訊息會被視窗後面的陰影蓋住。
+  String? _said;
+
+  Future<void> _save() async {
+    setState(() => _saving = true);
+    final result = await widget.service.saveToAlbum(widget.photo.id);
+    if (!mounted) return;
+    setState(() {
+      _saving = false;
+      _said = switch (result) {
+        AlbumSave.saved => '已存到手機相簿',
+        AlbumSave.notHad => '照片目前拿不到，請確認網路與登入後再試',
+        AlbumSave.noRoom => '手機的空間不足，沒有存到相簿',
+        AlbumSave.failed => '沒有存到相簿，請再試一次',
+      };
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => Dialog(
+        insetPadding: const EdgeInsets.all(12),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ClipRRect(
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(Radii.card)),
+            child: PhotoThumb(photo: widget.photo, service: widget.service, fit: BoxFit.contain),
+          ),
+          if (_said case final said?)
+            Padding(padding: const EdgeInsets.fromLTRB(16, 10, 16, 0), child: Text(said, textAlign: TextAlign.center)),
+          // 小螢幕或字型調大、一排放不下時,自動改成一個一排。
+          OverflowBar(alignment: MainAxisAlignment.end, overflowAlignment: OverflowBarAlignment.end, children: [
+            // 修改中:先從草稿拿掉,按「儲存」才生效。檢視中:確認後直接從紀錄刪掉(不用先按「修改」)。
+            if (widget.readOnly) ...[
+              TextButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: Text('刪除這張照片', style: TextStyle(color: context.colors.danger)),
+              ),
+              TextButton(onPressed: _saving ? null : _save, child: const Text('存到手機相簿')),
+            ] else
+              TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('移除這張照片')),
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('關閉')),
+          ]),
+        ]),
+      );
 }
 
 /// 照片縮圖:本機有就直接顯示;只在雲端的話先下載(沒網路時顯示提示)。

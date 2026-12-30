@@ -87,6 +87,7 @@ Google 的 ID Token 大約一小時就過期，不能當長期憑證。所以登
 ### 照片
 
 - 用系統的照片挑選器，不需要讀取全部相簿的權限。
+- 檢視紀錄時點開的照片，可以複製一份到相簿的「媽媽記副食品」，檔案一個位元組都不改。Android 10 起這不用權限，所以由 `AlbumChannel.kt` 直接寫進系統的媒體庫，不用套件。複製出去的那一份跟 App 分開，App 不會刪它。
 - 一律重新壓縮成 JPEG：長邊 1280 像素、品質 80，依方向資訊轉正，並移除拍攝地點等附帶資訊（HEIF 也轉成 JPEG）。
 - 開啟「照片存到雲端」時，照片上傳到使用者看得到的「媽媽記副食品/照片」資料夾（`drive.file` 權限：只能存取 App 自己建立的檔案），**核對雲端那一份（MD5）無誤後，手機上才不再保存正本**。
 - **照片的開關跟著紀錄同步**：先開「紀錄與雲端同步」才能開照片，照片開著時不能關紀錄同步。只開照片的話，別支手機看不到對應的紀錄，對帳時會以為照片沒有人用。
@@ -156,7 +157,7 @@ assets/
   datasets/   內建的公用資料（食材清單、單位；和後端第一次建表用的是同一份）
   texts/      使用者條款、隱私權政策、判斷邏輯說明、資料運用原則（和網站的是同一份）
   fonts/      Noto Sans TC 可變字型與它的授權條款（OFL）
-android/      套件名稱 tw.com.tutorarthur.mamafufood；除錯資訊與當機捕捉（Kotlin）；備份規則
+android/      套件名稱 tw.com.tutorarthur.mamafufood；除錯資訊、當機捕捉與存到相簿（Kotlin）；備份規則
 test/
   core/ data/ domain/ services/ state/   單元測試（雲端同步用假的雲端跑兩支手機的情境）
   ui/         畫面測試：layout/（版面與觸控目標，真字型）、golden/（截圖比對）
@@ -383,6 +384,7 @@ Export files (`.mff`) are saved to the "媽媽記副食品" folder in the user's
 ### Photos
 
 - The system photo picker is used, so no permission to read the whole gallery is needed.
+- A photo opened while viewing a record can be copied to the phone's album (媽媽記副食品), byte for byte. From Android 10 on that needs no permission, so `AlbumChannel.kt` writes to the system's media store itself, without a package. The copy is separate from the app, which never deletes it.
 - Photos are always recompressed to JPEG: 1280 pixels on the long side, quality 80, rotated upright per the orientation data, with location and other metadata removed (HEIF is converted to JPEG too).
 - With "Save photos to cloud" on, photos are uploaded to the user-visible "媽媽記副食品/照片" folder (`drive.file` scope: access only to files the app itself created), and **the phone gives up its own copy only after the cloud's copy is verified (MD5)**.
 - **The photo switch follows record sync**: it can be turned on only when "Sync records to cloud" is on, and record sync can't be turned off while it is on. With photos alone, other phones can't see the matching records and the daily comparison would take the photos for unused.
@@ -452,7 +454,7 @@ assets/
   datasets/   built-in public data (food list, units; the same files the backend seeds its tables with)
   texts/      terms of use, privacy policy, judgement logic, data-use principles (the same files as the website)
   fonts/      Noto Sans TC variable font and its license (OFL)
-android/      package name tw.com.tutorarthur.mamafufood; debug info and crash capture (Kotlin); backup rules
+android/      package name tw.com.tutorarthur.mamafufood; debug info, crash capture and saving to the album (Kotlin); backup rules
 test/
   core/ data/ domain/ services/ state/   unit tests (cloud sync runs two-phone scenarios against a fake cloud)
   ui/         screen tests: layout/ (layout and touch targets, real fonts), golden/ (screenshot comparison)

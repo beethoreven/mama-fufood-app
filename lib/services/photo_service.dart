@@ -22,6 +22,7 @@ import 'cache_leftovers.dart';
 import 'drive_store.dart';
 import 'drive_transfer.dart';
 import 'long_work.dart';
+import 'photo_album.dart';
 
 /// 編輯中的照片:已經存在的(只有編號),或剛選的(暫存檔,還沒存進紀錄)。
 class DraftPhoto {
@@ -306,6 +307,9 @@ class PhotoService {
       if (part != null) await deleteIfThere(part); // 改名之後就不在了
     }
   }
+
+  /// 複製一份到手機相簿。只在雲端的先下載。
+  Future<AlbumSave> saveToAlbum(String id) => const PhotoAlbum().save(() => resolve(id), ext: 'jpg', mime: 'image/jpeg');
 
   /// 手機上有的那一份:正本或暫存。
   Future<File?> _onPhone(String id) async {

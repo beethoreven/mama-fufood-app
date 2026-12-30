@@ -12,6 +12,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         DiagnosticsChannel(applicationContext).register(flutterEngine.dartExecutor.binaryMessenger)
+        AlbumChannel(applicationContext).register(flutterEngine.dartExecutor.binaryMessenger)
         WorkService.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         // 匯出這類要做很久的工作進行中,螢幕不要自動關掉。
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "tw.com.tutorarthur.mamafufood/screen").setMethodCallHandler { call, result ->
