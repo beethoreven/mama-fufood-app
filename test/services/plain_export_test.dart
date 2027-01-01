@@ -309,9 +309,9 @@ void main() {
   });
 
   group('工作資料夾刪不掉：只記下來，已經完成的匯出不能說成失敗', () {
-    /// 讓暫存資料夾(工作資料夾的上一層)不能刪東西,做完 [body] 再改回來。
+    /// 讓放工作資料夾的地方不能刪東西,做完 [body] 再改回來。
     Future<T> locked<T>(Future<T> Function(void Function() lock) body) async {
-      final tmpRoot = '${root.path}/tmp';
+      final tmpRoot = '${root.path}/support/work';
       try {
         return await body(() => Process.runSync('chmod', ['555', tmpRoot]));
       } finally {

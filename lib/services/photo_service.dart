@@ -141,22 +141,27 @@ class PhotoService {
 
   static const _leftovers = CacheLeftovers();
 
-  /// 從相簿選照片(系統的照片挑選器,不要求讀取整個相簿的權限),壓縮成暫存檔。
+  /// 從相簿選照片(系統的照片挑選器,不要求讀取整個相簿的權限),壓縮成還沒存檔的照片(放在系統不會清的工作資料夾)。
   Future<List<DraftPhoto>> pick(int max) async {
     if (max <= 0) return const [];
     final picked = await ImagePicker().pickMultiImage(limit: max >= 2 ? max : null, requestFullMetadata: false);
     final out = <DraftPhoto>[];
+    final mine = <File>[];
     try {
+      // 先全部搬出暫存資料夾再一張一張壓縮:後面幾張還在等的時候,系統可能把暫存清掉。
       for (final x in picked.take(max)) {
-        out.add(await _compress(x.path));
+        mine.add(await _leftovers.take(x.path));
+      }
+      for (final f in mine) {
+        out.add(await _compress(f.path));
       }
     } catch (_) {
       await discardDraft(out);
       rethrow;
     } finally {
       // 挑選器複製出來的原檔(含所有附帶資訊):壓縮完就不需要了,沒用到的也一起刪。
-      for (final x in picked) {
-        await _leftovers.removePicked(x.path);
+      for (final path in [for (final x in picked) x.path, for (final f in mine) f.path]) {
+        await _leftovers.removePicked(path);
       }
     }
     AppLog.info('photo.picked', {'n': out.length});
@@ -165,7 +170,7 @@ class PhotoService {
 
   Future<DraftPhoto> _compress(String source) async {
     final id = newId();
-    final target = p.join((await _dir(CacheLeftovers.draftFolder, cache: true)).path, '$id.jpg');
+    final target = p.join((await CacheLeftovers.workDir(CacheLeftovers.draftFolder)).path, '$id.jpg');
     // 長邊縮到 1280:外掛的縮放規則是「短邊比例與長邊比例取小的」,所以長邊那一側給 1280、
     // 另一側給 1,縮放就由長邊決定。寬高要用沒有轉正之前的(外掛先縮放、後轉正)。
     final buffer = await ui.ImmutableBuffer.fromFilePath(source);
@@ -319,7 +324,7 @@ class PhotoService {
     return null;
   }
 
-  /// 從雲端下載成暫存資料夾裡的 .part,由呼叫端改名或刪掉;雲端找不到回 null。
+  /// 從雲端下載成工作資料夾裡的 .part,由呼叫端改名或刪掉;雲端找不到回 null。
   /// 每次下載用不同的檔名:等太久放棄之後,前一個下載可能還在寫。
   /// [patience]:匯出用,只看有沒有進度、斷線接著下載,不限總時間。
   Future<File?> _download(CloudStore store, String id, {Patience? patience, void Function()? tellWaiting}) async {
@@ -328,7 +333,7 @@ class PhotoService {
         : store.downloadLarge(fileId, to, patience: patience, progress: (_, _, {bool waiting = false}) {
             if (waiting) tellWaiting?.call();
           });
-    final part = File('${(await _cachedFile(id)).path}.${newId()}.part');
+    final part = File(p.join((await CacheLeftovers.workDir(CacheLeftovers.downloadFolder)).path, '$id.${newId()}.part'));
     try {
       final known = (await _row(id))?.cloudFileId;
       if (known != null) {

@@ -4,7 +4,6 @@ import 'dart:io';
 import 'package:archive/archive_io.dart';
 import 'package:drift/drift.dart';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 
 import '../core/constants.dart';
 import '../core/log.dart';
@@ -133,11 +132,7 @@ class ExportService {
     }
   }
 
-  Future<Directory> _workDir() async {
-    final tmp = Directory(p.join((await getTemporaryDirectory()).path, '${CacheLeftovers.exportPrefix}${DateTime.now().millisecondsSinceEpoch}'));
-    await tmp.create(recursive: true);
-    return tmp;
-  }
+  Future<Directory> _workDir() => CacheLeftovers.workDir('${CacheLeftovers.exportPrefix}${DateTime.now().millisecondsSinceEpoch}');
 
   /// 只在雲端的照片估計的大小(長邊 1280、品質 80 的 JPEG 多半比這小)。
   static const _roughPhotoBytes = 600 * 1024;

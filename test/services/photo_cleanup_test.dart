@@ -323,4 +323,38 @@ void main() {
     expect(left.any((f) => f.existsSync()), isFalse);
     expect(other.existsSync(), isTrue);
   });
+
+  test('選擇器複製的那一份搬進工作資料夾；系統清掉暫存也還在。使用者自己的檔案不動', () async {
+    const leftovers = CacheLeftovers();
+    const uuid = '9d8e7f6a-5b4c-4d3e-8f2a-1b0c9d8e7f6a';
+    final copy = await File('${root.path}/tmp/$uuid/IMG_1.jpg').create(recursive: true);
+    await copy.writeAsBytes([1, 2, 3]);
+    final taken = await leftovers.take(copy.path);
+    expect(copy.parent.existsSync(), isFalse, reason: '外掛建的資料夾也不留');
+    Directory('${root.path}/tmp').deleteSync(recursive: true);
+    expect(taken.readAsBytesSync(), [1, 2, 3]);
+    await leftovers.removePicked(taken.path);
+    expect(taken.existsSync(), isFalse);
+
+    await Directory('${root.path}/tmp').create();
+    final mine = await File('${root.path}/mine.mff').create();
+    expect((await leftovers.take(mine.path)).path, mine.path);
+    expect(mine.existsSync(), isTrue);
+  });
+
+  test('工作資料夾：開 App 時全部清；回到 App 時只清超過 7 天的，還沒存檔的照片不清', () async {
+    final draft = File('${(await CacheLeftovers.workDir(CacheLeftovers.draftFolder)).path}/a.jpg');
+    final picked = File('${(await CacheLeftovers.workDir(CacheLeftovers.pickedFolder)).path}/b.jpg');
+    final export = File('${(await CacheLeftovers.workDir('${CacheLeftovers.exportPrefix}1')).path}/data.zip');
+    for (final f in [draft, picked, export]) {
+      await f.create();
+    }
+    await picked.setLastModified(DateTime.now().subtract(Timing.cacheKeep + const Duration(hours: 1)));
+    await draft.setLastModified(DateTime.now().subtract(Timing.cacheKeep + const Duration(hours: 1)));
+    const leftovers = CacheLeftovers();
+    await leftovers.sweep(olderThan: Timing.cacheKeep);
+    expect([draft, picked, export].map((f) => f.existsSync()), [true, false, true]);
+    await leftovers.sweep();
+    expect([draft, export].any((f) => f.existsSync()), isFalse);
+  });
 }

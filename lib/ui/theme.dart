@@ -203,12 +203,6 @@ ThemeData buildTheme(Brightness brightness) {
       thumbColor: WidgetStateProperty.resolveWith((st) => st.contains(WidgetState.selected) ? c.onAccent : c.text2),
       trackColor: WidgetStateProperty.resolveWith((st) => st.contains(WidgetState.selected) ? c.accent : c.surface2),
     ),
-    snackBarTheme: SnackBarThemeData(
-      behavior: SnackBarBehavior.floating,
-      backgroundColor: c.surface2,
-      contentTextStyle: s(14, 400, c.text),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-    ),
     listTileTheme: ListTileThemeData(iconColor: c.text2, textColor: c.text, minVerticalPadding: 12),
   );
 }

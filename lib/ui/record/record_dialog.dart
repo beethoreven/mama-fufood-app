@@ -683,6 +683,13 @@ class _RecordDialogState extends ConsumerState<RecordDialog> {
       if (await store.countOnDay(widget.babySeq, draftRecord.day, exceptId: isNew ? null : id) >= Limits.recordsPerDay) {
         throw const InputProblem('這一天已經有 ${Limits.recordsPerDay} 筆紀錄了');
       }
+      // 剛選的照片檔案要都還在。少了就說明怎麼做,不然只會一直「儲存失敗」。
+      for (final (i, p) in d.photos.indexed) {
+        if (p.isNew && !await p.file!.exists()) {
+          AppLog.warn('record.draft_photo_missing');
+          throw InputProblem('第 ${i + 1} 張照片讀不到了，請點開它、移除，再重新加入一次');
+        }
+      }
       final restored = await store.db.transaction(() async {
         await services.photos.stageDraft(recordId: id, photos: d.photos);
         return store.saveRecord(draftRecord, isNew: isNew, basedOn: _original);

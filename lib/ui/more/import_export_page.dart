@@ -162,10 +162,8 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
     final transfer = services.transfer;
     if (!_begin(context, services, '準備', export: true)) return;
     // 先拿好:匯出途中離開這一頁,匯出照樣做完,結果要顯示在當時看得到的畫面上。
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    void say(String text) => messenger
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 8)));
+    final show = toaster(context);
+    void say(String text) => show(text, seconds: 8);
     try {
       if (!await ensureDrive(context, services, '匯出')) return;
       final result = await LongWork.during(
@@ -210,10 +208,8 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
       return;
     }
     if (!_begin(context, services, '準備', export: true)) return;
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    void say(String text) => messenger
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 8)));
+    final show = toaster(context);
+    void say(String text) => show(text, seconds: 8);
     try {
       final room = await services.exporter.roomNeededPlain();
       if (!mounted) return;
@@ -327,10 +323,8 @@ Future<void> importFlow(BuildContext context, WidgetRef ref, void Function(Strin
   if (!_begin(context, services, '選擇匯出檔')) return;
   // 先拿好:離開這一頁之後匯入還是會做完(紀錄照樣寫進去),那時這一頁的 context 已經不能用,
   // 結果要顯示在當時看得到的畫面上,不然沒有人知道匯入完成了沒有。
-  final messenger = ScaffoldMessenger.maybeOf(context);
-  void say(String text) => messenger
-    ?..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 8)));
+  final show = toaster(context);
+  void say(String text) => show(text, seconds: 8);
   String? current;
   void setStep(String? s) {
     current = s;
@@ -351,11 +345,12 @@ Future<void> importFlow(BuildContext context, WidgetRef ref, void Function(Strin
     return;
   }
   final paths = [for (final f in picked) ?f.path];
+  File? taken;
   ImportPlan? plan;
   try {
     if (!context.mounted || paths.isEmpty) return;
     if (picked.length > 1) throw const ImportProblem('一次只能匯入一個檔案，請只選一個匯出檔。');
-    final file = File(paths.single);
+    final file = taken = await const CacheLeftovers().take(paths.single);
     setStep('檢查檔案');
     // 不加密的匯出檔:不用登入,但要先看過警告、輸入「匯入」;加密的(和認不出來的)照原本的流程。
     final plain = await services.importer.kindOf(file) == ImportKind.plain;
@@ -422,7 +417,7 @@ Future<void> importFlow(BuildContext context, WidgetRef ref, void Function(Strin
   } on ImportProblem catch (e) {
     context.mounted ? _problemDialog(context, '沒有匯入', e.message) : say('沒有匯入：${e.message}');
   } catch (e, st) {
-    AppLog.error('import.error', ErrorWithoutNames(e, [...paths, for (final f in picked) f.name]), st);
+    AppLog.error('import.error', ErrorWithoutNames(e, [...paths, ?taken?.path, for (final f in picked) f.name]), st);
     if (!context.mounted) {
       // 紀錄的寫入在同一個交易裡,失敗時手機上的紀錄不變。
       say('匯入沒有成功，手機上的紀錄沒有改變，請再試一次。');
@@ -436,8 +431,8 @@ Future<void> importFlow(BuildContext context, WidgetRef ref, void Function(Strin
     }
   } finally {
     if (plan != null) await services.importer.cleanup(plan);
-    // 選擇器複製到暫存資料夾的那一份,用完就刪(使用者自己的檔案不會動到)。
-    for (final path in paths) {
+    // 選擇器複製的那一份,用完就刪(使用者自己的檔案不會動到)。
+    for (final path in [...paths, ?taken?.path]) {
       await const CacheLeftovers().removePicked(path);
     }
     setStep(null);

@@ -61,10 +61,8 @@ Future<bool> signOutFlow(BuildContext context, Services services,
     {bool expired = false, bool everywhere = false, VoidCallback? openExport}) async {
   final store = services.store;
   // 先拿好:清完之後回到第一次開啟的畫面,這一頁已經不在了,結果要顯示在那時看得到的畫面上。
-  final messenger = ScaffoldMessenger.maybeOf(context);
-  void say(String text, {int seconds = 5}) => messenger
-    ?..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(text), duration: Duration(seconds: seconds)));
+  final show = toaster(context);
+  void say(String text, {int seconds = 5}) => show(text, seconds: seconds);
   if (expired) {
     // 只登出、不刪:同步、關照片開關都不擋;正在匯出或匯入(要用雲端硬碟的權限)才等它做完。
     if (services.transfer.step.value != null || services.signingOut.value) {

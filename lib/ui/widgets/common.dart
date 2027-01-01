@@ -5,6 +5,8 @@ import '../../domain/judgement.dart';
 import '../../domain/record.dart';
 import '../theme.dart';
 
+export 'toast.dart';
+
 /// 免責小字。月曆頁因版面空間不放,其他頁面都放;
 /// 小對話框與提示訊息不放。
 abstract final class Disclaimers {
@@ -225,13 +227,6 @@ class _InfoPopoverState extends State<InfoPopover> {
       ),
     );
   }
-}
-
-/// 在畫面下方顯示一則提示(toast)。
-void toast(BuildContext context, String message, {int seconds = 3}) {
-  final messenger = ScaffoldMessenger.maybeOf(context);
-  messenger?.hideCurrentSnackBar();
-  messenger?.showSnackBar(SnackBar(content: Text(message), duration: Duration(seconds: seconds)));
 }
 
 /// 二次確認。

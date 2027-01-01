@@ -128,6 +128,22 @@ void main() {
             if (e.uri.pathSegments.any((s) => s.startsWith(CacheLeftovers.exportPrefix))) e.path,
         ];
 
+    test('做到一半系統清空暫存資料夾：匯出、匯入都照樣完成', () async {
+      void purge() {
+        final tmp = Directory('${root.path}/tmp');
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+
+      final done = await exporter().run(cloud, progress: (_) => purge());
+      final f = File('${root.path}/purged.mff');
+      await f.writeAsBytes(cloud.files.values.singleWhere((e) => e.name == done.fileName).bytes);
+      final plan = await importer.prepare(f, cloud, progress: (_) => purge());
+      purge();
+      expect(plan.dir.listSync(), isNotEmpty);
+      await importer.cleanup(plan);
+      expect(left(), isEmpty);
+    });
+
     test('中途失敗：暫存的工作檔都清掉', () async {
       cloud.brokenDownloads = 99;
       await expectLater(exporter().run(cloud), throwsA(isA<ExportProblem>()));

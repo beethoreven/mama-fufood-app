@@ -7,7 +7,6 @@ import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:drift/drift.dart' show Value;
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 
 import '../core/constants.dart';
 import '../core/log.dart';
@@ -180,8 +179,7 @@ class ImportService {
     final plain = await kindOf(file) == ImportKind.plain;
     if (plain && !plainApproved) throw const ImportProblem(plainNotApproved);
     final header = plain ? null : await checkFile(file);
-    final dir = Directory(p.join((await getTemporaryDirectory()).path, '${CacheLeftovers.importPrefix}${DateTime.now().millisecondsSinceEpoch}'));
-    await dir.create(recursive: true);
+    final dir = await CacheLeftovers.workDir('${CacheLeftovers.importPrefix}${DateTime.now().millisecondsSinceEpoch}');
     try {
       final File zip;
       if (header == null) {
